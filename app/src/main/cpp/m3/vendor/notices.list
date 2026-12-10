@@ -1,0 +1,11 @@
+NOTICE
+licenses/*
+freetype/*.TXT
+freetype/README.md
+harfbuzz/COPYING
+harfbuzz/ORIGIN.md
+sheenbidi/LICENSE
+sheenbidi/ORIGIN.md
+emoji/LICENSE-Unicode
+material/LICENSE
+material/ORIGIN.md

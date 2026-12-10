@@ -1,0 +1,71 @@
+Third-party sources
+
+`stb_truetype.h` v1.26: https://github.com/nothings/stb, commit `9600522de53973336fa033a289858a4354cbb04c`. Copyright Sean Barrett and contributors. Used under the MIT license embedded at the end of the header.
+
+`app/src/main/assets/sans.ttf`, `sans_500.ttf`, and `sans_bold.ttf` are Google Sans, copyright 2025 The Google Sans Project Authors. They are licensed under the SIL Open Font License 1.1. See `fonts/GoogleSans-LICENSE` and `fonts/GoogleSans-TRADEMARKS`.
+
+Source: https://github.com/google/fonts/tree/7af0d90b4d532ffa4b041937b560c6df4e7b1e95/ofl/googlesans/GoogleSans%5BGRAD%2Copsz%2Cwght%5D.ttf
+
+Static instances were generated using fontTools 4.68.0 `instantiateVariableFont`, with axes `wght=400` / `wght=500` / `wght=700`, `opsz=17`, `GRAD=0`, `updateFontNames=True`, and the original font timestamp preserved. Font names identify the bundled typefaces.
+
+- Source variable-font SHA-256: `d0a87d835a944b8b40d0e82a5651bb59ab97b936a2aeed5946eb57e7b2a3a90a`
+- SHA-256 `stb_truetype.h`: `428cfe93520f2aed5e413a220b0db5bba5b17e2ebe5a64e4a8efa9eeeb67ec5f`
+- SHA-256 `app/src/main/assets/sans.ttf`: `4fcc7a564b991799cfed8a95df7015f715f2f33b62521364328cb60ba0160031`
+- SHA-256 `app/src/main/assets/sans_500.ttf`: `d82363da9eb08a4c17c14cc6f3f22622fb80944e6f741375b4b1bcb240323cf9`
+- SHA-256 `app/src/main/assets/sans_bold.ttf`: `dcbfa5881a011a84f4231471ad08655d40ed70d5e4f060fdd6b1ea4fbb6393bf`
+- SHA-256 `fonts/GoogleSans-LICENSE`: `2b75ef20f13d83a7514aee452c4782c20cdc9ff2dee17600f44d37a06d4fb958`
+- SHA-256 `fonts/GoogleSans-TRADEMARKS`: `0897ea955c1cbc070079d16f762086b952430b8cd5d1e4886d1d64b065052d7d`
+
+`app/src/main/assets/icons.ttf`: subset of Material Icons Round, Copyright 2019 Google LLC. Licensed under Apache License 2.0; see `fonts/MaterialIcons-LICENSE` (packaged under `META-INF/licenses/`).
+
+Source: https://github.com/google/material-design-icons/blob/10ecc14790612ca8fd164e3f4ffe9c16fc50d5b7/font/MaterialIconsRound-Regular.otf
+
+Contains the Material icon code points listed in `m3/gl.cpp` (`icon_cps`), including `refresh` (U+E5D5). Subset and converted from cubic OpenType outlines to quadratic TrueType using fontTools 4.68.0 `Cu2QuPen(max_err=0.5, reverse_direction=True)` for the SDF rasterizer. Outline tolerance is 0.5 of 512 font units per em, below 0.024dp at 24dp icon size. No runtime fontTools dependency.
+
+- Original icon-font SHA-256: `bad85e5454b6288104ce03806c37323bcd8f145e3094e727860173ac8c91062e`
+- SHA-256 `app/src/main/assets/icons.ttf`: `2ecbe4043fd6bea047c02f465df4ec49b0d944564aa121408b1a492bdca88f9d`
+
+The optional local body overrides `app/src/main/assets/body.ttf` and
+`body_bold.ttf` were originally MiSans, designed by Beijing Xiaomi Mobile
+Software Co., Ltd. and Hanyi Fonts. See `fonts/MiSans-ORIGIN.md` for the source
+and fingerprints and `fonts/MiSans-LICENSE` for the license agreement.
+
+The shared M3 renderer and Android UI adaptations include work by NikkaGames.
+The imported renderer is based on revision cad9b641dca4b79429410413c779505ab7accac4,
+with upstream credits in UPSTREAM.md at that revision. See licenses/GPL-3.0.txt
+for the GNU General Public License, version 3.
+
+The renderer uses FreeType 2.13.3, HarfBuzz 12.3.2, SheenBidi 3.0.0 and Unicode
+17.0 emoji and grapheme data. Portions of this software are copyright © 2024
+The FreeType Project (https://freetype.org). All rights reserved. Font mask
+gamma follows Skia chrome/m130, Copyright 2012 Google Inc. Sources, revisions
+and license texts are in the corresponding vendor directories and APK notices.
+
+The bundled symbols face is documented in fonts/NotoSansSymbols-ORIGIN.md.
+The optional local Medium and Brand overrides were originally Product Sans
+Medium and Facebook Sans Bold from NikkaGames revision
+`bdef250ad894a09d969f05df9d52670ae3bf47f7`, under `app/src/main/res/font`.
+Those files carry their own embedded notices.
+The Roboto, Roboto Mono, Merriweather and Noto Serif faces retain their
+notices under fonts/.
+
+The particle, video, and navigation effects and the offline emoji artwork are
+adapted from Telegram for Android, copyright Nikolai Kudashov and contributors,
+licensed under GNU GPL version 2 or later. The offline artwork includes the
+64px `emoji.pack` and the 128px `emoji_2642.rgba` fallback glyph. The camera
+flip and flash masks are derived from `msg_photo_switch2.webp` and
+`media_photo_flash_{off2,auto2,on2}.webp`. The cutout controls use the masks of
+`media_magic_cut.webp`, `media_button_erase.webp`, `media_button_restore.webp`,
+and `media_sticker_stroke.webp`. The icon sources are in
+`TMessagesProj/src/main/res/drawable-xxhdpi`. See `licenses/LICENSE-Telegram`.
+[Source](https://github.com/DrKLO/Telegram)
+
+The backdrop blur follows Haze 1.7.0, copyright 2023 Christopher Banes and
+contributors. See `licenses/LICENSE-Haze`.
+
+The sample files in `app/src/main/assets/media` are resized RGBA copies of
+the scikit-image 0.25.2 examples. NASA supplied the public domain Eileen
+Collins photograph (`astronaut.rgba`). SpaceX released the DSCOVR launch
+photograph (`rocket.rgba`) into the public domain. Lav Varshney dedicated
+the camera photograph (`camera.rgba`) to the public domain under CC0.
+[Sample sources](https://github.com/scikit-image/scikit-image/blob/v0.25.2/skimage/data/_fetchers.py)

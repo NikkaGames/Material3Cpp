@@ -1,0 +1,17 @@
+src/base/ftsystem.c
+src/base/ftinit.c
+src/base/ftdebug.c
+src/base/ftbase.c
+src/base/ftbbox.c
+src/base/ftglyph.c
+src/base/ftbitmap.c
+src/base/ftmm.c
+src/autofit/autofit.c
+src/truetype/truetype.c
+src/cff/cff.c
+src/psaux/psaux.c
+src/pshinter/pshinter.c
+src/psnames/psnames.c
+src/raster/raster.c
+src/sfnt/sfnt.c
+src/smooth/smooth.c
