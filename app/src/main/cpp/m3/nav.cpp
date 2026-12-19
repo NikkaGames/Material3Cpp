@@ -35,7 +35,10 @@ NavController::NavController(std::string start, NavStyle motion) : motion(motion
 
 void NavController::onChange(Action action) { notify = std::move(action); }
 void NavController::change() {
-    if (auto live = signal.lock()) live->dirty = true;
+    if (auto live = signal.lock()) {
+        live->dirty = true;
+        live->only_scroll = false;
+    }
     if (notify) notify();
 }
 

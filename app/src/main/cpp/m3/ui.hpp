@@ -303,58 +303,103 @@ struct Gestures {
 
 class Modifier {
 public:
-    Modifier padding(float all) const;
-    Modifier padding(float horizontal, float vertical) const;
-    Modifier width(float value) const;
-    Modifier height(float value) const;
-    Modifier aspectRatio(float ratio, bool matchHeightFirst = false) const;
+    Modifier padding(float all) const&;
+    Modifier padding(float all) &&;
+    Modifier padding(float horizontal, float vertical) const&;
+    Modifier padding(float horizontal, float vertical) &&;
+    Modifier width(float value) const&;
+    Modifier width(float value) &&;
+    Modifier height(float value) const&;
+    Modifier height(float value) &&;
+    Modifier aspectRatio(float ratio, bool matchHeightFirst = false) const&;
+    Modifier aspectRatio(float ratio, bool matchHeightFirst = false) &&;
     // Sets a Button's painted face height without shrinking its layout or hit target.
-    Modifier visualHeight(float value) const;
-    Modifier visualSize(float width, float height) const;
-    Modifier visualOffset(float x, float y) const;
-    Modifier minSize(float width, float height) const;
-    Modifier widthIn(float minimum, float maximum) const;
-    Modifier heightIn(float minimum, float maximum) const;
-    Modifier size(float width, float height) const;
-    Modifier fillMaxWidth() const;
-    Modifier fillMaxWidth(float fraction) const;
-    Modifier fillMaxHeight() const;
-    Modifier fillMaxHeight(float fraction) const;
-    Modifier fillMaxSize() const;
-    Modifier weight(float value, bool fill = true) const;
-    Modifier scrollable() const;
+    Modifier visualHeight(float value) const&;
+    Modifier visualHeight(float value) &&;
+    Modifier visualSize(float width, float height) const&;
+    Modifier visualSize(float width, float height) &&;
+    Modifier visualOffset(float x, float y) const&;
+    Modifier visualOffset(float x, float y) &&;
+    Modifier minSize(float width, float height) const&;
+    Modifier minSize(float width, float height) &&;
+    Modifier widthIn(float minimum, float maximum) const&;
+    Modifier widthIn(float minimum, float maximum) &&;
+    Modifier heightIn(float minimum, float maximum) const&;
+    Modifier heightIn(float minimum, float maximum) &&;
+    Modifier size(float width, float height) const&;
+    Modifier size(float width, float height) &&;
+    Modifier fillMaxWidth() const&;
+    Modifier fillMaxWidth() &&;
+    Modifier fillMaxWidth(float fraction) const&;
+    Modifier fillMaxWidth(float fraction) &&;
+    Modifier fillMaxHeight() const&;
+    Modifier fillMaxHeight() &&;
+    Modifier fillMaxHeight(float fraction) const&;
+    Modifier fillMaxHeight(float fraction) &&;
+    Modifier fillMaxSize() const&;
+    Modifier fillMaxSize() &&;
+    Modifier weight(float value, bool fill = true) const&;
+    Modifier weight(float value, bool fill = true) &&;
+    Modifier scrollable() const&;
+    Modifier scrollable() &&;
     // Optionally reveal a focused editor when focus moves or the viewport shrinks.
-    Modifier verticalScroll(const ScrollState& state, bool reveal_focus = false) const;
-    Modifier horizontalScroll(const ScrollState& state) const;
-    Modifier key(std::string value) const;
-    Modifier background(Color value) const;
-    Modifier background(Brush value) const;
-    Modifier contentColor(Color value) const;
-    Modifier border(Color color, float width = 1) const;
-    Modifier border(Brush brush, float width = 1) const;
-    Modifier radius(float value) const;
-    Modifier corners(float top_left, float top_right, float bottom_right, float bottom_left) const;
-    Modifier elevation(float value) const;
-    Modifier clickable(Action click, bool enabled = true) const;
-    Modifier gestures(Gestures events) const;
+    Modifier verticalScroll(const ScrollState& state, bool reveal_focus = false) const&;
+    Modifier verticalScroll(const ScrollState& state, bool reveal_focus = false) &&;
+    Modifier horizontalScroll(const ScrollState& state) const&;
+    Modifier horizontalScroll(const ScrollState& state) &&;
+    Modifier key(std::string value) const&;
+    Modifier key(std::string value) &&;
+    Modifier background(Color value) const&;
+    Modifier background(Color value) &&;
+    Modifier background(Brush value) const&;
+    Modifier background(Brush value) &&;
+    Modifier contentColor(Color value) const&;
+    Modifier contentColor(Color value) &&;
+    Modifier border(Color color, float width = 1) const&;
+    Modifier border(Color color, float width = 1) &&;
+    Modifier border(Brush brush, float width = 1) const&;
+    Modifier border(Brush brush, float width = 1) &&;
+    Modifier radius(float value) const&;
+    Modifier radius(float value) &&;
+    Modifier corners(float top_left, float top_right, float bottom_right, float bottom_left) const&;
+    Modifier corners(float top_left, float top_right, float bottom_right, float bottom_left) &&;
+    Modifier elevation(float value) const&;
+    Modifier elevation(float value) &&;
+    Modifier clickable(Action click, bool enabled = true) const&;
+    Modifier clickable(Action click, bool enabled = true) &&;
+    Modifier gestures(Gestures events) const&;
+    Modifier gestures(Gestures events) &&;
     Modifier nestedScroll(std::function<float(float)> pre,
-                          std::function<float(float)> post = {}, Action stop = {}) const;
+                          std::function<float(float)> post = {}, Action stop = {}) const&;
+    Modifier nestedScroll(std::function<float(float)> pre,
+                          std::function<float(float)> post = {}, Action stop = {}) &&;
     // Dispatch frame-sampled drag and fling deltas through the nested scroll callbacks.
-    Modifier scrollChain(bool enabled = true) const;
-    Modifier preserveFocus() const;
-    Modifier alpha(float value) const;
-    Modifier scale(float value) const;
+    Modifier scrollChain(bool enabled = true) const&;
+    Modifier scrollChain(bool enabled = true) &&;
+    Modifier preserveFocus() const&;
+    Modifier preserveFocus() &&;
+    Modifier alpha(float value) const&;
+    Modifier alpha(float value) &&;
+    Modifier scale(float value) const&;
+    Modifier scale(float value) &&;
     // Interpolate painted placement from an absolute box while retaining layout.
-    Modifier drawFrom(Rect source, float remaining) const;
-    Modifier offset(float x, float y) const;
-    Modifier input(bool allowed) const;
+    Modifier drawFrom(Rect source, float remaining) const&;
+    Modifier drawFrom(Rect source, float remaining) &&;
+    Modifier offset(float x, float y) const&;
+    Modifier offset(float x, float y) &&;
+    Modifier input(bool allowed) const&;
+    Modifier input(bool allowed) &&;
     // Claims hits inside the layout bound after its child controls.
-    Modifier hitBlock() const;
-    Modifier align(Alignment value) const;
+    Modifier hitBlock() const&;
+    Modifier hitBlock() &&;
+    Modifier align(Alignment value) const&;
+    Modifier align(Alignment value) &&;
     // Centers children across a Row/Column, or on both axes in a Box.
-    Modifier center() const;
+    Modifier center() const&;
+    Modifier center() &&;
     // Clips descendant drawing and input to this rectangular layout bound.
-    Modifier clip() const;
+    Modifier clip() const&;
+    Modifier clip() &&;
 
     float pad_x = 0, pad_y = 0, req_w = -1, req_h = -1, aspect_ratio = 0;
     float visual_w = -1, visual_h = -1;
@@ -431,11 +476,18 @@ namespace detail {
 struct Signal {
     bool dirty = true;
     bool recompose_on_frame = false;
+    // Every mark since the last composition came from list scrolling, so
+    // unchanged rows can be moved instead of rebuilt.
+    bool only_scroll = false;
     TaskSignal wake;
+    // A row's own reads land here; invalidating them reruns this composition.
+    std::weak_ptr<Signal> parent;
 };
 struct Slot {
     virtual ~Slot() = default;
     virtual std::type_index type() const = 0;
+    // The composition pass that last claimed this slot.
+    std::uint64_t pass = 0;
 };
 template<class T> struct Cell : Slot {
     explicit Cell(T initial) : value(std::move(initial)) {}
@@ -501,7 +553,10 @@ public:
         }
         cell->value = std::move(value);
         auto live = signal.lock();
-        if (live) live->dirty = true;
+        if (live) {
+            live->dirty = true;
+            live->only_scroll = false;
+        }
         cell->observers.invalidate();
     }
     State(std::shared_ptr<detail::Cell<T>> data, std::weak_ptr<detail::Signal> live)
@@ -525,14 +580,14 @@ State<T> remember(
     const std::string& key, T initial, const Keys&... keys) {
     if (key.empty()) throw std::invalid_argument("empty state key");
     using KeyTuple = std::tuple<Keys...>;
-    auto current = std::make_tuple(keys...);
     auto slot = detail::remember_slot(key, typeid(T), [&] {
-        return std::make_shared<detail::KeyCell<T, KeyTuple>>(std::move(initial), current);
+        return std::make_shared<detail::KeyCell<T, KeyTuple>>(std::move(initial), KeyTuple(keys...));
     });
     auto cell = std::dynamic_pointer_cast<detail::KeyCell<T, KeyTuple>>(slot.first);
     if (!cell) throw std::logic_error("remember key storage type changed: " + key);
-    if (cell->keys != current) {
-        cell->keys = std::move(current);
+    // Compare through references so unchanged keys are never copied.
+    if (cell->keys != std::tie(keys...)) {
+        cell->keys = KeyTuple(keys...);
         cell->value = std::move(initial);
     }
     return State<T>(std::static_pointer_cast<detail::Cell<T>>(cell), slot.second);
@@ -572,14 +627,13 @@ State<T> remember(
     const std::string& key, Factory&& factory, const Keys&... keys) {
     if (key.empty()) throw std::invalid_argument("empty state key");
     using KeyTuple = std::tuple<Keys...>;
-    auto current = std::make_tuple(keys...);
     auto slot = detail::remember_slot(key, typeid(T), [&] {
-        return std::make_shared<detail::KeyCell<T, KeyTuple>>(factory(), current);
+        return std::make_shared<detail::KeyCell<T, KeyTuple>>(factory(), KeyTuple(keys...));
     });
     auto cell = std::dynamic_pointer_cast<detail::KeyCell<T, KeyTuple>>(slot.first);
     if (!cell) throw std::logic_error("remember key storage type changed: " + key);
-    if (cell->keys != current) {
-        cell->keys = std::move(current);
+    if (cell->keys != std::tie(keys...)) {
+        cell->keys = KeyTuple(keys...);
         cell->value = factory();
     }
     return State<T>(std::static_pointer_cast<detail::Cell<T>>(cell), slot.second);
@@ -801,6 +855,10 @@ void ModalBottomSheet(Action onDismiss, const Modifier& modifier, const Content&
                       const Content& handle = {}, std::optional<SheetMotion> motion = {});
 void ModalBottomSheet(Action onDismiss, const Modifier& modifier, const Content& content,
                       const Content& handle, std::optional<SheetMotion> motion, Action onBack);
+
+// Profiling: called with each animation key or state write that asks for
+// another composition, and with "compose" for each composition. Empty to stop.
+void traceMotion(std::function<void(const std::string&)> note);
 
 class Engine {
 public:

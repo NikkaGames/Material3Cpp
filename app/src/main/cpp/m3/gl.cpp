@@ -25,6 +25,7 @@
 #include <list>
 #include <optional>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -42,6 +43,43 @@ constexpr std::size_t image_cache_max = 64 * 1024 * 1024;
 constexpr int gradient_max_stops = 8;
 constexpr int gauss_pairs = 128;
 constexpr int flat_min_px = 250000;
+constexpr std::size_t memo_max = 8;
+// Window regions one frame may copy ahead for later backdrops.
+constexpr std::size_t grab_max = 4;
+
+// FNV-1a over draw inputs. Structs are added field by field so padding
+// bytes never reach the hash.
+struct DrawHash {
+    std::uint64_t value = 0xcbf29ce484222325ull;
+
+    void bytes(const void* data, std::size_t size) {
+        const auto* at = static_cast<const unsigned char*>(data);
+        for (std::size_t i = 0; i < size; i++) {
+            value ^= at[i];
+            value *= 0x100000001b3ull;
+        }
+    }
+    template <class T>
+    DrawHash& add(T item) {
+        static_assert(std::is_arithmetic_v<T> || std::is_enum_v<T>, "add struct fields individually");
+        bytes(&item, sizeof item);
+        return *this;
+    }
+    DrawHash& add(Vec2 at) { return add(at.x).add(at.y); }
+    DrawHash& add(Rect box) { return add(box.x).add(box.y).add(box.w).add(box.h); }
+    DrawHash& add(Color ink) { return add(ink.r).add(ink.g).add(ink.b).add(ink.a); }
+    DrawHash& add(const std::array<float, 4>& list) {
+        for (float item : list) {
+            add(item);
+        }
+        return *this;
+    }
+    DrawHash& add(const std::string& text) {
+        add(text.size());
+        bytes(text.data(), text.size());
+        return *this;
+    }
+};
 constexpr std::array<int, static_cast<std::size_t>(IconName::Count)> icon_cps{{
     0xe88a, 0xe71c, 0xe5c4, 0xe518, 0xe51c,
     0xe5ca, 0xe5cd, 0xe8f0, 0xe145, 0xe5d4,
@@ -504,7 +542,7 @@ precision highp int;
 uniform sampler2D u_tex;
 uniform sampler2D u_noise_tex;
 uniform vec2 u_source_size;
-uniform float u_tex_width;
+uniform vec2 u_tex_size;
 uniform vec2 u_dest_size;
 uniform vec4 u_sample;
 uniform vec4 u_tint;
@@ -537,13 +575,13 @@ vec4 source_linear(vec2 p) {
     return mix(mix(source_pixel(lo), source_pixel(lo + ivec2(1, 0)), part.x),
                mix(source_pixel(lo + ivec2(0, 1)), source_pixel(lo + ivec2(1, 1)), part.x), part.y);
 }
-float inside_x(float x) {
-    return clamp(x, 0.5, u_source_size.x - 0.5) / u_tex_width;
+vec2 filter_uv(vec2 uv) {
+    if (any(notEqual(u_tex_size, u_source_size)))
+        return clamp(uv * u_source_size, vec2(0.5), u_source_size - 0.5) / u_tex_size;
+    return uv;
 }
 vec4 read_pixel(vec2 p) {
-    vec2 uv = p / u_source_size;
-    if (u_tex_width != u_source_size.x) uv.x = inside_x(p.x);
-    return texture(u_tex, uv);
+    return texture(u_tex, filter_uv(p / u_source_size));
 }
 float blur_ramp(float y) {
     if (u_ramp.y <= 0.0) return 1.0;
@@ -660,8 +698,7 @@ void main() {
         vec2 at = vec2(p.x - u_sample.x, u_sample.y - p.y);
         vec2 uv = at / u_sample.zw;
         float strength = blur_strength(uv.y * u_source_size.y);
-        if (u_tex_width != u_source_size.x) uv.x = inside_x(uv.x * u_source_size.x);
-        vec4 color = panel_color(texture(u_tex, uv));
+        vec4 color = panel_color(texture(u_tex, filter_uv(uv)));
         if (u_feather.y > 0.0) {
             // Let the original framebuffer carry fine detail as the kernel narrows.
             float coverage = smoothstep(0.0, 2.0, u_sigma * strength);
@@ -703,6 +740,19 @@ void main() {
         if (any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) discard;
         float cover = texture(u_noise_tex, uv).a * u_opac;
         frag_color = vec4(texture(u_tex, uv).rgb * cover, cover);
+        return;
+    }
+    if (u_mode == 9) {
+        // Reconstruct the four bilinear samples of an intermediate half-size blit.
+        vec2 half_size = max(ceil(u_source_size * 0.5), u_dest_size);
+        vec2 at = p * (half_size / u_dest_size) - 0.5;
+        vec2 low = floor(at) + 0.5;
+        vec2 high = min(low + 1.0, half_size - 0.5);
+        vec2 part = fract(at);
+        vec2 step = u_source_size / half_size;
+        vec4 lower = mix(read_pixel(low * step), read_pixel(vec2(high.x, low.y) * step), part.x);
+        vec4 upper = mix(read_pixel(vec2(low.x, high.y) * step), read_pixel(high * step), part.x);
+        frag_color = mix(lower, upper, part.y);
         return;
     }
     vec2 axis = u_mode == 1 ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
@@ -766,6 +816,8 @@ struct FilterTarget final : ImageTex {
     EGLContext context = EGL_NO_CONTEXT;
     ~FilterTarget() override { drop(true); }
     std::uint32_t name() const override { return texture; }
+    // The pool reuses a target only after every image holding it is released.
+    bool fixed() const override { return true; }
     void drop(bool current) noexcept {
         if (current && context == eglGetCurrentContext()) {
             if (frame) glDeleteFramebuffers(1, &frame);
@@ -914,13 +966,14 @@ struct StageTex final : ImageTex {
     explicit StageTex(std::shared_ptr<FilterTarget> value) : target(std::move(value)) {}
     std::uint32_t name() const override { return target->name(); }
     bool bottom_up() const override { return true; }
+    bool fixed() const override { return true; }
     std::shared_ptr<FilterTarget> target;
 };
 
 struct FilterPipeline {
     GLuint program = 0, vao = 0, clamp_sampler = 0, repeat_sampler = 0;
     GLint source_size = -1, dest_size = -1, sample = -1, tint = -1, decay = -1;
-    GLint tex_width = -1;
+    GLint tex_size = -1;
     GLint normalize = -1, noise = -1, input_scale = -1, radius = -1, mode = -1, taps = -1, pairs = -1;
     GLint ramp = -1, feather = -1, max_blur = -1, backdrop = -1, opacity = -1;
     GLint blur_box = -1, corner = -1, panel_tone = -1;
@@ -992,7 +1045,7 @@ struct FilterPipeline {
         }
         const auto loc = [&](const char* name) { return glGetUniformLocation(program, name); };
         source_size = loc("u_source_size"); dest_size = loc("u_dest_size"); sample = loc("u_sample");
-        tex_width = loc("u_tex_width");
+        tex_size = loc("u_tex_size");
         tint = loc("u_tint"); decay = loc("u_decay"); normalize = loc("u_normalize");
         noise = loc("u_noise"); input_scale = loc("u_input_scale"); radius = loc("u_radius"); mode = loc("u_mode");
         taps = loc("u_taps[0]"); pairs = loc("u_pairs");
@@ -1053,22 +1106,24 @@ struct FilterPipeline {
         glUniform1i(pairs, pair_cnt);
     }
     void draw(const FilterTarget& target, GLuint source, int width, int height, int pass,
-              int src_cap = 0, int out_w = 0) {
+              const FilterTarget* source_store = nullptr, int out_w = 0, int out_h = 0) {
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target.frame);
         // Each pass defines every output texel its consumer can sample.
         constexpr GLenum color = GL_COLOR_ATTACHMENT0;
         glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, 1, &color);
         if (!out_w) out_w = target.width;
-        glViewport(0, 0, out_w, target.height);
+        if (!out_h) out_h = target.height;
+        glViewport(0, 0, out_w, out_h);
         glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, source);
         glUniform2f(source_size, width, height);
-        glUniform1f(tex_width, src_cap ? src_cap : width);
-        glUniform2f(dest_size, out_w, target.height);
+        glUniform2f(tex_size, source_store ? source_store->width : width,
+                    source_store ? source_store->height : height);
+        glUniform2f(dest_size, out_w, out_h);
         glUniform1i(mode, pass);
         glDrawArrays(GL_TRIANGLES, 0, 3);
     }
     void blit(const FilterTarget& target, GLint frame, const std::array<int, 4>& box,
-              GLenum sampling, bool save_read, int out_w = 0) {
+              GLenum sampling, bool save_read, int out_w = 0, int out_h = 0) {
         glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(frame));
         const GLenum read = frame ? GL_COLOR_ATTACHMENT0 : GL_BACK;
         GLint old_read = read;
@@ -1079,8 +1134,8 @@ struct FilterPipeline {
         glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, 1, &color);
         glDisable(GL_SCISSOR_TEST);
         if (save_read) glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-        glBlitFramebuffer(box[0], box[1], box[2], box[3], 0, 0, out_w ? out_w : target.width, target.height,
-                          GL_COLOR_BUFFER_BIT, sampling);
+        glBlitFramebuffer(box[0], box[1], box[2], box[3], 0, 0,
+                          out_w ? out_w : target.width, out_h ? out_h : target.height, GL_COLOR_BUFFER_BIT, sampling);
         glReadBuffer(static_cast<GLenum>(old_read));
     }
 };
@@ -1961,6 +2016,37 @@ struct GlCanvas::Impl {
     std::array<int, 4> scissor_px{};
     Rect view_clip;
     Saved saved;
+    // Window draws since begin(), in order. A backdrop reuses the previous
+    // frame's blur only when every draw reaching its sample matches.
+    struct DrawMark {
+        std::array<int, 4> box;
+        std::uint64_t key;
+        bool live;
+    };
+    std::vector<DrawMark> marks;
+    int mute = 0;
+    // Draws in this scope belong to content already marked by identity.
+    struct Hush {
+        Impl& gl;
+        explicit Hush(Impl& value) : gl(value) { ++gl.mute; }
+        ~Hush() { --gl.mute; }
+    };
+    struct BlurMemo {
+        std::uint64_t key = 0, used = 0;
+        std::shared_ptr<FilterTarget> small;
+    };
+    std::vector<BlurMemo> memos;
+    // A window region copied while an earlier backdrop had already resolved
+    // the tiles. It stands in for the window until a draw reaches it.
+    struct Grab {
+        std::array<int, 4> box;
+        std::array<int, 2> at;
+        GLint frame = 0;
+        std::size_t since = 0;
+        std::shared_ptr<FilterTarget> copy;
+    };
+    std::vector<std::array<int, 4>> reads, last_reads;
+    std::vector<Grab> grabs;
 
     unsigned face_id(FontFamily family, FontWeight weight) const {
         return face_slot(faces, family, weight);
@@ -2043,6 +2129,126 @@ struct GlCanvas::Impl {
         if (view_clip.w <= 0 || view_clip.h <= 0) return false;
         return !(box.x + box.w + pad < view_clip.x || box.y + box.h + pad < view_clip.y ||
                  box.x - pad > view_clip.x + view_clip.w || box.y - pad > view_clip.y + view_clip.h);
+    }
+
+    // CPU pixels are immutable per stamp. A GPU texture is stable only when
+    // its owner guarantees it; otherwise the draw counts as changed.
+    static void add_image(DrawHash& hash, bool& live, const ImageBitmap& image) {
+        hash.add(image.identity()).add(image.revision()).add(image.frame_id());
+        hash.add(image.width()).add(image.height());
+        const auto* tex = image.gpu_tex();
+        if (!tex) return;
+
+        hash.add(tex->name());
+        live = live || !tex->fixed();
+    }
+
+    static void add_spec(DrawHash& hash, const BlurSpec& spec) {
+        hash.add(spec.radius).add(spec.scale).add(spec.tint).add(spec.noise);
+        hash.add(spec.ramp).add(spec.feather).add(spec.corner).add(spec.corners).add(spec.tone);
+    }
+
+    // Record the window pixels a draw can reach inside the active scissor.
+    void mark(Rect area, const DrawHash& hash, bool live = false) {
+        if (!drawing || layer_fb || mute) return;
+
+        const int clip_y = height - scissor_px[1] - scissor_px[3];
+        std::array<int, 4> box{scissor_px[0], clip_y, scissor_px[0] + scissor_px[2], clip_y + scissor_px[3]};
+        if (std::isfinite(area.x) && std::isfinite(area.y) && std::isfinite(area.w) && std::isfinite(area.h)) {
+            const auto px = [](float value, int lo, int hi) {
+                return static_cast<int>(std::clamp(value, static_cast<float>(lo), static_cast<float>(hi)));
+            };
+            // One extra pixel covers edge antialiasing and rounding.
+            const int left = px(std::floor(area.x * density) - 1, box[0], box[2]);
+            const int top = px(std::floor(area.y * density) - 1, box[1], box[3]);
+            const int right = px(std::ceil((area.x + area.w) * density) + 1, box[0], box[2]);
+            const int bottom = px(std::ceil((area.y + area.h) * density) + 1, box[1], box[3]);
+            box = {left, top, right, bottom};
+        }
+        if (box[0] >= box[2] || box[1] >= box[3]) return;
+
+        DrawHash key = hash;
+        for (int edge : scissor_px) {
+            key.add(edge);
+        }
+        marks.push_back({box, key.value, live});
+    }
+
+    Rect full_area() const { return {0, 0, width / density, height / density}; }
+
+    // Fingerprint, in draw order, every mark that reaches a pixel region.
+    std::uint64_t region_key(const std::array<int, 4>& area, bool& live) const {
+        DrawHash hash;
+        for (const auto& item : marks) {
+            if (item.box[0] >= area[2] || item.box[2] <= area[0] ||
+                item.box[1] >= area[3] || item.box[3] <= area[1]) continue;
+            hash.add(item.key);
+            live = live || item.live;
+        }
+        return hash.value;
+    }
+
+    // A memo is valid only if it was produced on this or the previous frame
+    // in the current context.
+    BlurMemo* find_memo(std::uint64_t key) {
+        for (auto& memo : memos) {
+            if (memo.key != key || memo.used + 1 < frame_index || !memo.small->texture ||
+                memo.small->context != eglGetCurrentContext()) continue;
+            memo.used = frame_index;
+            return &memo;
+        }
+        return nullptr;
+    }
+
+    // True if a draw marked after index from reaches the pixel region.
+    bool touched(const std::array<int, 4>& area, std::size_t from) const {
+        for (std::size_t at = from; at < marks.size(); ++at) {
+            const auto& box = marks[at].box;
+            if (box[0] < area[2] && box[2] > area[0] && box[1] < area[3] && box[3] > area[1]) return true;
+        }
+        return false;
+    }
+
+    // Linear blits may read a texel past the region, so copies keep a margin.
+    std::array<int, 4> grab_area(const std::array<int, 4>& box) const {
+        return {std::max(0, box[0] - 2), std::max(0, box[1] - 2),
+                std::min(width, box[2] + 2), std::min(height, box[3] + 2)};
+    }
+
+    const Grab* find_grab(const std::array<int, 4>& box, GLint frame) const {
+        for (auto it = grabs.rbegin(); it != grabs.rend(); ++it) {
+            if (it->box != box || it->frame != frame) continue;
+            return touched(grab_area(box), it->since) ? nullptr : &*it;
+        }
+        return nullptr;
+    }
+
+    // Each readback of the window resolves every tile. While they are
+    // resolved, copy the regions that later backdrops read last frame.
+    void take_grabs(GLint frame) {
+        for (const auto& box : last_reads) {
+            if (grabs.size() >= grab_max) break;
+            if (std::find(reads.begin(), reads.end(), box) != reads.end() || find_grab(box, frame)) continue;
+            const auto area = grab_area(box);
+            const int w = area[2] - area[0], h = area[3] - area[1];
+            if (w <= 0 || h <= 0 || w > max_texture_size || h > max_texture_size) continue;
+            auto copy = filter.target(w, h);
+            filter.blit(*copy, frame, {area[0], height - area[1], area[2], height - area[3]}, GL_NEAREST, false);
+            grabs.push_back({box, {area[0], area[1]}, frame, marks.size(), std::move(copy)});
+        }
+    }
+
+    void keep_memo(std::uint64_t key, std::shared_ptr<FilterTarget> small) {
+        auto slot = std::find_if(memos.begin(), memos.end(), [&](const BlurMemo& memo) {
+            return memo.key == key;
+        });
+        if (slot == memos.end() && memos.size() >= memo_max) {
+            slot = std::min_element(memos.begin(), memos.end(), [](const BlurMemo& a, const BlurMemo& b) {
+                return a.used < b.used;
+            });
+        }
+        if (slot == memos.end()) slot = memos.insert(memos.end(), BlurMemo{});
+        *slot = {key, frame_index, std::move(small)};
     }
 
     void put_row() {
@@ -2242,6 +2448,9 @@ struct GlCanvas::Impl {
         float pad = kind == 5 ? thick * 3 : 1.5f / density;
         if (!visible(box, pad)) return;
         const Rect area{box.x - pad, box.y - pad, box.w + pad * 2, box.h + pad * 2};
+        DrawHash hash;
+        hash.add(kind).add(box).add(corners).add(thick).add(c).add(a).add(b);
+        mark(area, hash);
         if (kind == 0 && box.w * box.h * density * density >= flat_min_px &&
             corners == std::array<float, 4>{}) {
             // SrcOver of the clear color leaves an opaque, cleared framebuffer intact.
@@ -2690,6 +2899,8 @@ void GlCanvas::seed(std::initializer_list<FontSeed> fonts,
 void GlCanvas::release() {
     if (!impl) return;
     if (impl->drawing) end();
+    impl->memos.clear();
+    impl->grabs.clear();
     impl->filter.drop(true);
     impl->scatter.drop(true);
     impl->vid_blur.release(true);
@@ -2711,6 +2922,9 @@ void GlCanvas::release() {
 void GlCanvas::abandon() {
     if (!impl) return;
     emo_paints().erase(this);
+    impl->memos.clear();
+    impl->marks.clear();
+    impl->grabs.clear();
     impl->filter.drop(false);
     impl->scatter.drop(false);
     impl->vid_blur.release(false);
@@ -2883,6 +3097,18 @@ void GlCanvas::begin(int width, int height, float density, Color clear) {
     glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     glEnable(GL_SCISSOR_TEST);
     impl->scissor(true);
+    impl->marks.clear();
+    impl->mute = 0;
+    impl->grabs.clear();
+    impl->last_reads.swap(impl->reads);
+    impl->reads.clear();
+    auto& memos = impl->memos;
+    memos.erase(std::remove_if(memos.begin(), memos.end(), [&](const Impl::BlurMemo& memo) {
+        return memo.used + 1 < impl->frame_index;
+    }), memos.end());
+    DrawHash scene;
+    scene.add(width).add(height).add(density).add(clear);
+    impl->mark(impl->full_area(), scene);
     glUseProgram(impl->program);
     glBindVertexArray(impl->vao);
     glBindBuffer(GL_ARRAY_BUFFER, impl->vbo);
@@ -2937,6 +3163,14 @@ void GlCanvas::baseLayer(Rect box, const std::shared_ptr<const PaintId>& id, con
                        base.fills == gl.base_fills && base.underlay == underlay && base.surface == surface;
     const bool capture = match && base.seen + 1 == gl.frame_index;
     base.seen = gl.frame_index;
+    // The base cache already treats one paint identity as fixed content. The
+    // held identity keeps its address unique across consecutive frames.
+    DrawHash hash;
+    hash.add(reinterpret_cast<std::uintptr_t>(id.get())).add(box).add(gl.base_fills);
+    for (float value : underlay) {
+        hash.add(value);
+    }
+    gl.mark(box, hash);
     if (match && base.ready) {
         gl.base_fills = 0;
         glDisable(GL_BLEND);
@@ -2950,7 +3184,10 @@ void GlCanvas::baseLayer(Rect box, const std::shared_ptr<const PaintId>& id, con
     base.id = id; base.w = gl.width; base.h = gl.height; base.density = gl.density;
     base.fills = gl.base_fills; base.underlay = underlay; base.surface = surface; base.ready = false;
     gl.flush();
-    paint();
+    {
+        Impl::Hush hush(gl);
+        paint();
+    }
     if (!capture) return;
     gl.flush();
     if (!base.texture) glGenTextures(1, &base.texture);
@@ -3112,6 +3349,8 @@ bool GlCanvas::scatter(Rect box, const ImageBitmap& bitmap, float seconds, float
     const auto* tex = bitmap.gpu_tex();
     if (!impl->drawing || !tex || !tex->name() || box.w <= 0 || box.h <= 0) return false;
     if (seconds >= 2 || alpha <= 0) return true;
+    // Particles keep feedback state between frames and leave their box.
+    impl->mark(impl->full_area(), {}, true);
     const bool fast = !impl->preserve_state;
     impl->flush();
     FilterState state(fast ? Impl::restore_canvas_state_fast : nullptr, impl.get(), impl->layer_fb);
@@ -3238,11 +3477,20 @@ ImageBitmap GlCanvas::blur(const ImageBitmap& source, Rect sample_px, float radi
 
 bool GlCanvas::drawBlur(Rect dest, const ImageBitmap& source, Rect sample, const BlurSpec& spec,
                         const ImageBitmap& tile, Rect view, float alpha) {
-    if (!impl->drawing) return false;
+    if (!impl->drawing || (!glass_on() && spec.radius > 0)) return false;
     if (dest.w <= 0 || dest.h <= 0 || alpha <= 0 || !impl->visible(dest)) return true;
+    DrawHash hash;
+    bool live = false;
+    Impl::add_image(hash, live, source);
+    Impl::add_image(hash, live, tile);
+    Impl::add_spec(hash, spec);
+    hash.add(dest).add(sample).add(view).add(alpha);
+    impl->mark(dest, hash, live);
     BlurDraw draw{dest, alpha};
     const auto effect = blur_img(source, sample, spec, tile, view, &draw);
     if (effect.empty()) return draw.drawn;
+    // The result is a new image each call; the mark above already covers it.
+    Impl::Hush hush(*impl);
     image(dest, effect, ContentScale::FillBounds, {}, {1, 1, 1, alpha});
     return true;
 }
@@ -3250,6 +3498,12 @@ bool GlCanvas::drawBlur(Rect dest, const ImageBitmap& source, Rect sample, const
 bool GlCanvas::blurMask(Rect dest, const ImageBitmap& source, const ImageBitmap& mask, float alpha) {
     if (!impl->drawing || source.empty() || mask.empty()) return false;
     if (dest.w <= 0 || dest.h <= 0 || alpha <= 0 || !impl->visible(dest)) return true;
+    DrawHash hash;
+    bool live = false;
+    Impl::add_image(hash, live, source);
+    Impl::add_image(hash, live, mask);
+    hash.add(dest).add(alpha);
+    impl->mark(dest, hash, live);
     impl->flush();
     const bool fast = !impl->preserve_state;
     FilterState state(fast ? Impl::restore_canvas_state_fast : nullptr, impl.get(), impl->layer_fb);
@@ -3293,6 +3547,13 @@ bool GlCanvas::blurMask(Rect dest, const ImageBitmap& source, const ImageBitmap&
     return true;
 }
 
+static float blur_scale(float radius, float scale, bool varying = false) {
+    // Keep more taps where the radius varies across the image.
+    const float min_sigma = varying ? 8.0f : 6.0f;
+    while (radius * scale >= 2 * min_sigma) scale *= 0.5f;
+    return scale;
+}
+
 ImageBitmap GlCanvas::blur_img(const ImageBitmap& source, Rect sample_px, const BlurSpec& spec,
                                const ImageBitmap& noise_texture, Rect view, BlurDraw* draw) {
     const float radius_px = spec.radius, input_scale = spec.scale, noise = spec.noise;
@@ -3323,10 +3584,8 @@ ImageBitmap GlCanvas::blur_img(const ImageBitmap& source, Rect sample_px, const 
         (noise > 0 && noise_texture.gpu_tex() && !noise_texture.gpu_tex()->name())) return {};
     const int width = std::max(1, static_cast<int>(std::round(sample_px.w)));
     const int height = std::max(1, static_cast<int>(std::round(sample_px.h)));
-    // A wide Gaussian needs fewer taps on a smaller image. Keep the material
-    // at its original pixel scale so the noise tile does not grow with it.
-    const bool broad = radius_px * input_scale >= 24;
-    const float work = broad ? input_scale * .5f : input_scale;
+    const float work = blur_scale(radius_px, input_scale);
+    const bool broad = work < input_scale;
     const int small_w = std::max(1, static_cast<int>(std::round(sample_px.w * work)));
     const int small_h = std::max(1, static_cast<int>(std::round(sample_px.h * work)));
     if (impl->drawing) impl->flush();
@@ -3355,7 +3614,25 @@ ImageBitmap GlCanvas::blur_img(const ImageBitmap& source, Rect sample_px, const 
     glUniform1f(filter.input_scale, input_scale);
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, noise_tex.texture);
-    filter.draw(*small, source_tex.texture, source.width(), source.height(), 0);
+    glActiveTexture(GL_TEXTURE0);
+    // Premultiply while sampling the crop, then halve through linear
+    // intermediates to preserve fine strokes and translucent edges.
+    int crop_w = std::max(small_w, static_cast<int>(std::round(sample_px.w * 0.5f)));
+    int crop_h = std::max(small_h, static_cast<int>(std::round(sample_px.h * 0.5f)));
+    if (crop_w == small_w && crop_h == small_h) {
+        filter.draw(*small, source_tex.texture, source.width(), source.height(), 0);
+    } else {
+        auto stage = filter.target(crop_w, crop_h);
+        filter.draw(*stage, source_tex.texture, source.width(), source.height(), 0);
+        while (crop_w > small_w || crop_h > small_h) {
+            const std::array<int, 4> crop{0, 0, crop_w, crop_h};
+            crop_w = std::max(small_w, (crop_w + 1) / 2);
+            crop_h = std::max(small_h, (crop_h + 1) / 2);
+            auto next = crop_w == small_w && crop_h == small_h ? small : filter.target(crop_w, crop_h);
+            filter.blit(*next, stage->frame, crop, GL_LINEAR, !fast_state);
+            stage = std::move(next);
+        }
+    }
     filter.draw(*horizontal, small->texture, small_w, small_h, 1);
     const bool cropped = view.w < 1 || view.h < 1;
     const auto view_px = [](Rect area, int w, int h) {
@@ -3416,7 +3693,7 @@ ImageBitmap GlCanvas::blur_img(const ImageBitmap& source, Rect sample_px, const 
 
 bool GlCanvas::backdrop(Rect bounds, Rect sample, const BlurSpec& spec, const ImageBitmap& tile,
                         float alpha) {
-    if (!impl->drawing) return false;
+    if (!impl->drawing || (!glass_on() && spec.radius > 0)) return false;
     const float d = impl->density;
     const float radius = spec.radius * d;
     const float feather = spec.feather * d;
@@ -3451,8 +3728,10 @@ bool GlCanvas::backdrop(Rect bounds, Rect sample, const BlurSpec& spec, const Im
     const int right = std::min(impl->width, static_cast<int>(std::ceil((sample.x + sample.w) * d)));
     const int bottom = std::min(impl->height, static_cast<int>(std::ceil((sample.y + sample.h) * d)));
     const int width = right - left, height = bottom - top;
-    const int small_w = std::max(1, static_cast<int>(std::round(width * spec.scale)));
-    const int small_h = std::max(1, static_cast<int>(std::round(height * spec.scale)));
+    const bool varying = spec.ramp >= 0 || feather > 0;
+    const float work = blur_scale(radius, spec.scale, varying);
+    const int small_w = std::max(1, static_cast<int>(std::round(width * work)));
+    const int small_h = std::max(1, static_cast<int>(std::round(height * work)));
     if (width <= 0 || height <= 0) return true;
     if (small_w > impl->max_texture_size || small_h > impl->max_texture_size) return false;
     impl->flush();
@@ -3461,46 +3740,19 @@ bool GlCanvas::backdrop(Rect bounds, Rect sample, const BlurSpec& spec, const Im
     GLint samples = impl->layer_fb ? 0 : impl->win_samples;
     if (!fast_state || samples < 0) glGetIntegerv(GL_SAMPLES, &samples);
     if (fast_state && !impl->layer_fb) impl->win_samples = samples;
-    // Translating a full-width bar changes its visible sample, but its scratch
-    // textures can keep the same width. Clamp taps to the logical image edge.
+    // Full-width sheets change height while dragging. Reuse scratch textures
+    // at the same width and in groups of 32 rows as their sample moves.
     int stage_w = wide ? std::min(impl->max_texture_size, impl->width) : width;
-    const int small_cap = std::max(small_w, static_cast<int>(std::round(stage_w * spec.scale)));
-    const auto small = filter.target(small_cap, small_h);
-    const auto filter_mid = filter.target(small_cap, small_h);
-    std::array<int, 4> src{left, impl->height - top, right, impl->height - bottom};
-    GLint frame = state.draw_frame;
-    std::shared_ptr<FilterTarget> stage;
-    const auto reduce = [&](int w, int h, GLenum sampling) {
-        auto target = filter.target(std::max(w, stage_w), h);
-        filter.blit(*target, frame, src, sampling, !fast_state, w);
-        src = {0, 0, w, h};
-        frame = static_cast<GLint>(target->frame);
-        stage = std::move(target);
+    const auto storage_height = [&](int height) {
+        constexpr int rows = 32;
+        return wide ? std::min(impl->max_texture_size, ((height + rows - 1) / rows) * rows) : height;
     };
-    if (samples > 0 && (width != small_w || height != small_h)) {
-        if (width > impl->max_texture_size || height > impl->max_texture_size) return false;
-        reduce(width, height, GL_NEAREST);
-        samples = 0;
-    }
-    // A single bilinear blit can skip thin strokes when shrinking by more than 2x.
-    for (int w = width, h = height; w > 2 * small_w || h > 2 * small_h;) {
-        w = std::clamp((w + 1) / 2, small_w, impl->max_texture_size);
-        h = std::clamp((h + 1) / 2, small_h, impl->max_texture_size);
-        stage_w = (stage_w + 1) / 2;
-        reduce(w, h, GL_LINEAR);
-    }
-    filter.blit(*small, frame, src, samples > 0 ? GL_NEAREST : GL_LINEAR, !fast_state, small_w);
-    filter.prepare(fast_state);
-    const float sigma = radius * spec.scale;
+    const int small_cap = std::max(small_w, static_cast<int>(std::round(stage_w * work)));
+    const int small_rows = storage_height(small_h);
+    const float sigma = radius * work;
     const float scale_y = small_h / static_cast<float>(height);
     const float bar_top = (bounds.y * d - top) * scale_y;
     const float bar_h = bounds.h * d * scale_y;
-    const bool varying = spec.ramp >= 0 || feather > 0;
-    glUniform1i(filter.backdrop, 1);
-    filter.kernel(sigma);
-    glUniform1f(filter.max_blur, sigma);
-    glUniform3f(filter.ramp, bar_top, spec.ramp >= 0 ? 1 / bar_h : 0, spec.ramp);
-    glUniform2f(filter.feather, bar_top + bar_h, feather > 0 ? 1 / (feather * scale_y) : 0);
     const int view_l = std::max(left, static_cast<int>(std::floor(view.x * d)));
     const int view_r = std::min(right, static_cast<int>(std::ceil((view.x + view.w) * d)));
     const int view_t = std::max(top, static_cast<int>(std::floor(view.y * d)));
@@ -3508,12 +3760,90 @@ bool GlCanvas::backdrop(Rect bounds, Rect sample, const BlurSpec& spec, const Im
     // Keep the neighboring rows needed for interpolation into the full-size bar.
     const int y0 = std::max(0, static_cast<int>(std::floor((view_t - top) * scale_y)) - 1);
     const int y1 = std::min(small_h, static_cast<int>(std::ceil((view_b - top) * scale_y)) + 1);
-    if (!varying) filter.draw(*filter_mid, small->texture, small_w, small_h, 1, small_cap, small_w);
-    glEnable(GL_SCISSOR_TEST);
-    glScissor(0, y0, small_w, y1 - y0);
-    // Filter vertically first when sigma varies by row so both axes use the same radius.
-    if (varying) filter.draw(*filter_mid, small->texture, small_w, small_h, 2, small_cap, small_w);
-    filter.draw(*small, filter_mid->texture, small_w, small_h, varying ? 1 : 2, small_cap, small_w);
+
+    // Reuse the previous frame's blur when every draw under the sample is
+    // unchanged. This skips the framebuffer readback, which forces a tile
+    // resolve on tiled GPUs, and all reduction and Gaussian passes. Linear
+    // blits may read a texel past the sample, so the region grows by two.
+    bool live = !fast_state || impl->layer_fb;
+    DrawHash key;
+    key.add(impl->region_key({left - 2, top - 2, right + 2, bottom + 2}, live));
+    key.add(impl->width).add(impl->height).add(left).add(top).add(right).add(bottom);
+    key.add(small_w).add(small_h).add(small_cap).add(small_rows).add(stage_w).add(samples);
+    key.add(work).add(sigma).add(varying).add(spec.ramp).add(feather).add(bar_top).add(bar_h);
+    key.add(y0).add(y1);
+    auto* memo = live ? nullptr : impl->find_memo(key.value);
+    const bool window = fast_state && impl->drawing && !impl->layer_fb;
+    const std::array<int, 4> region{left, top, right, bottom};
+    if (window && impl->reads.size() < 4 * grab_max) impl->reads.push_back(region);
+    const auto small = memo ? memo->small : filter.target(small_cap, small_rows);
+    std::shared_ptr<FilterTarget> filter_mid;
+    if (memo) {
+        filter.prepare(fast_state);
+    } else {
+        filter_mid = filter.target(small_cap, small_rows);
+        std::array<int, 4> src{left, impl->height - top, right, impl->height - bottom};
+        GLint frame = state.draw_frame;
+        if (window) {
+            if (const auto* grab = impl->find_grab(region, frame)) {
+                // Copies run top-down, like every stage after the first.
+                src = {left - grab->at[0], top - grab->at[1], right - grab->at[0], bottom - grab->at[1]};
+                frame = static_cast<GLint>(grab->copy->frame);
+                samples = 0;
+            } else {
+                impl->take_grabs(frame);
+            }
+        }
+        std::shared_ptr<FilterTarget> stage;
+        const auto reduce = [&](int w, int h, GLenum sampling) {
+            auto target = filter.target(std::max(w, stage_w), storage_height(h));
+            filter.blit(*target, frame, src, sampling, !fast_state, w, h);
+            src = {0, 0, w, h};
+            frame = static_cast<GLint>(target->frame);
+            stage = std::move(target);
+        };
+        if (samples > 0 && (width != small_w || height != small_h)) {
+            if (width > impl->max_texture_size || height > impl->max_texture_size) return false;
+            reduce(width, height, GL_NEAREST);
+            samples = 0;
+        }
+        // A single bilinear blit can skip thin strokes when shrinking by more than 2x.
+        bool fused = false;
+        for (int w = width, h = height; w > 2 * small_w || h > 2 * small_h;) {
+            const int half_w = std::clamp((w + 1) / 2, small_w, impl->max_texture_size);
+            const int half_h = std::clamp((h + 1) / 2, small_h, impl->max_texture_size);
+            if (work < spec.scale && stage && half_w <= 2 * small_w && half_h <= 2 * small_h) {
+                filter.prepare(fast_state);
+                filter.draw(*small, stage->texture, w, h, 9, stage.get(), small_w, small_h);
+                fused = true;
+                break;
+            }
+            w = half_w;
+            h = half_h;
+            stage_w = (stage_w + 1) / 2;
+            reduce(w, h, GL_LINEAR);
+        }
+        if (!fused) {
+            filter.blit(*small, frame, src, samples > 0 ? GL_NEAREST : GL_LINEAR, !fast_state, small_w, small_h);
+            filter.prepare(fast_state);
+        }
+    }
+    glUniform1i(filter.backdrop, 1);
+    filter.kernel(sigma);
+    glUniform1f(filter.max_blur, sigma);
+    glUniform3f(filter.ramp, bar_top, spec.ramp >= 0 ? 1 / bar_h : 0, spec.ramp);
+    glUniform2f(filter.feather, bar_top + bar_h, feather > 0 ? 1 / (feather * scale_y) : 0);
+    if (memo) {
+        glEnable(GL_SCISSOR_TEST);
+    } else {
+        if (!varying) filter.draw(*filter_mid, small->texture, small_w, small_h, 1, small.get(), small_w, small_h);
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(0, y0, small_w, y1 - y0);
+        // Filter vertically first when sigma varies by row so both axes use the same radius.
+        if (varying) filter.draw(*filter_mid, small->texture, small_w, small_h, 2, small.get(), small_w, small_h);
+        filter.draw(*small, filter_mid->texture, small_w, small_h, varying ? 1 : 2, filter_mid.get(), small_w, small_h);
+        if (!live) impl->keep_memo(key.value, small);
+    }
 
     bool transient = false;
     GLuint grain = 0;
@@ -3524,7 +3854,7 @@ bool GlCanvas::backdrop(Rect bounds, Rect sample, const BlurSpec& spec, const Im
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, small->texture);
     glUniform2f(filter.source_size, small_w, small_h);
-    glUniform1f(filter.tex_width, small_cap);
+    glUniform2f(filter.tex_size, small_cap, small_rows);
     glUniform4f(filter.sample, left, impl->height - top, width, height);
     glUniform4f(filter.tint, tint.r, tint.g, tint.b, tint.a);
     glUniform1f(filter.noise, grain ? spec.noise : 0);
@@ -3534,6 +3864,8 @@ bool GlCanvas::backdrop(Rect bounds, Rect sample, const BlurSpec& spec, const Im
     if (std::any_of(corners.begin(), corners.end(), [](float radius) { return radius > 0; }))
         glUniform4f(filter.blur_box, (bounds.x + bounds.w * .5f) * d, impl->height - (bounds.y + bounds.h * .5f) * d,
                     bounds.w * d * .5f, bounds.h * d * .5f);
+    // Keep feather coverage independent of the filter's working resolution.
+    glUniform1f(filter.max_blur, radius * spec.scale);
     glUniform1i(filter.mode, 4);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(state.draw_frame));
     glViewport(0, 0, impl->width, impl->height);
@@ -3542,6 +3874,11 @@ bool GlCanvas::backdrop(Rect bounds, Rect sample, const BlurSpec& spec, const Im
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     impl->clear_only = false;
+    DrawHash ink = key;
+    Impl::add_spec(ink, spec);
+    Impl::add_image(ink, live, tile);
+    ink.add(bounds).add(alpha);
+    impl->mark(view, ink, live);
     if (transient) glDeleteTextures(1, &grain);
     if (static const bool diagnostics = std::getenv("M3_GL_DIAGNOSTICS") != nullptr;
         !fast_state || diagnostics) check_gl_error("GPU backdrop failed");
@@ -3579,6 +3916,15 @@ void GlCanvas::textSpan(Vec2 origin, const std::string& text, float size, float 
     const float pad = 2 * scale;
     if (run.glyphs.empty() || !impl->visible({origin.x + run.ink.x * scale, origin.y + run.ink.y * scale,
                                             run.ink.w * scale, run.ink.h * scale}, pad)) return;
+    DrawHash hash;
+    hash.add(origin).add(text).add(size).add(factor).add(color).add(weight).add(family).add(dir);
+    for (const auto& span : spans) {
+        hash.add(span.first).add(span.last).add(span.family).add(span.weight);
+    }
+    // Glyph rasters carry a transparent border and snap to whole pixels.
+    const float edge = pad + 2 * dp;
+    impl->mark({origin.x + run.ink.x * scale - edge, origin.y + run.ink.y * scale - edge,
+                run.ink.w * scale + 2 * edge, run.ink.h * scale + 2 * edge}, hash);
     color.a = std::min(1.f, color.a);
     const float bucket = mask_bucket(color);
     const Color white{1, 1, 1, color.a};
@@ -3672,8 +4018,11 @@ void GlCanvas::icon(Rect box, IconName icon, Color color) {
     auto glyph = impl->raster(index, 2);
     impl->mode(4);
     impl->color(color);
-    impl->quad({x + glyph.dx * ratio, y + glyph.dy * ratio, glyph.w * ratio, glyph.h * ratio},
-               float(glyph.x) / atlas_px, float(glyph.y) / atlas_px,
+    const Rect target{x + glyph.dx * ratio, y + glyph.dy * ratio, glyph.w * ratio, glyph.h * ratio};
+    DrawHash hash;
+    hash.add(icon).add(box).add(color);
+    impl->mark(target, hash);
+    impl->quad(target, float(glyph.x) / atlas_px, float(glyph.y) / atlas_px,
                float(glyph.x + glyph.w) / atlas_px, float(glyph.y + glyph.h) / atlas_px);
 }
 
@@ -3697,6 +4046,12 @@ void GlCanvas::gradient(Rect box, Vec2 start, Vec2 end,
         !std::isfinite(radius) || radius < 0 || !std::isfinite(width) || width < 0 ||
         stops.size() < 2 || stops.size() > gradient_max_stops)
         throw std::invalid_argument("invalid linear gradient");
+    DrawHash hash;
+    hash.add(box).add(start).add(end).add(radius).add(width);
+    for (const auto& stop : stops) {
+        hash.add(stop.position).add(stop.color);
+    }
+    impl->mark(box, hash);
     impl->flush();
     std::array<float, gradient_max_stops * 4> colors{};
     std::array<float, gradient_max_stops> positions{};
@@ -3735,6 +4090,12 @@ void GlCanvas::radialGradient(Rect box, Vec2 center, float radius,
         !std::isfinite(radius) || radius <= 0 ||
         stops.size() < 2 || stops.size() > gradient_max_stops)
         throw std::invalid_argument("invalid radial gradient");
+    DrawHash hash;
+    hash.add(box).add(center).add(radius);
+    for (const auto& stop : stops) {
+        hash.add(stop.position).add(stop.color);
+    }
+    impl->mark(box, hash);
     impl->flush();
     std::array<float, gradient_max_stops * 4> colors{};
     std::array<float, gradient_max_stops> positions{};
@@ -3775,6 +4136,12 @@ void GlCanvas::imageRotateY(Rect box, const ImageBitmap& bitmap, float pivot_x,
                            float radians, float camera_distance, float alpha) {
     const auto* texture = bitmap.gpu_tex();
     if (!impl->drawing || !texture || !texture->name() || alpha <= 0 || camera_distance <= 0) return;
+    DrawHash hash;
+    bool live = false;
+    Impl::add_image(hash, live, bitmap);
+    hash.add(box).add(pivot_x).add(radians).add(camera_distance).add(alpha);
+    // Perspective can project the quad beyond its box.
+    impl->mark(impl->full_area(), hash, live);
     impl->flush();
     glBindTexture(GL_TEXTURE_2D, texture->name());
     impl->mode(14);
@@ -3802,6 +4169,11 @@ void GlCanvas::imageTurn(Rect box, const ImageBitmap& bitmap, float angle, float
     const auto* gpu = bitmap.gpu_tex();
     const auto texture = gpu ? gpu->name() : impl->bitmap_texture(bitmap, transient);
     if (!texture) return;
+    DrawHash hash;
+    bool live = false;
+    Impl::add_image(hash, live, bitmap);
+    hash.add(box).add(angle).add(alpha).add(mirror);
+    impl->mark(bounds, hash, live);
     impl->flush();
     glBindTexture(GL_TEXTURE_2D, texture);
     impl->mode(16);
@@ -3830,6 +4202,11 @@ void GlCanvas::imageSpot(Rect box, const ImageBitmap& bitmap, Rect source, float
     const auto* gpu = bitmap.gpu_tex();
     const auto texture = gpu ? gpu->name() : impl->bitmap_texture(bitmap, transient);
     if (!texture) return;
+    DrawHash hash;
+    bool live = false;
+    Impl::add_image(hash, live, bitmap);
+    hash.add(box).add(source).add(angle).add(radius).add(mag).add(alpha);
+    impl->mark(bounds, hash, live);
     impl->flush();
     glBindTexture(GL_TEXTURE_2D, texture);
     impl->mode(17);
@@ -3887,6 +4264,12 @@ void GlCanvas::image_fx(Rect box, const ImageBitmap& bitmap, ContentScale scale,
     const GLuint texture = gpu ? gpu->name() : impl->bitmap_texture(bitmap, transient);
     if (!texture) return;
     if (gpu && gpu->bottom_up()) { v0 = 1 - v0; v1 = 1 - v1; }
+    DrawHash hash;
+    bool live = false;
+    Impl::add_image(hash, live, bitmap);
+    hash.add(destination).add(u0).add(v0).add(u1).add(v1).add(radii).add(tint);
+    hash.add(fx.center).add(fx.radius).add(fx.dust).add(fx.edge_aa);
+    impl->mark(destination, hash, live);
     impl->flush();
     glBindTexture(GL_TEXTURE_2D, texture);
     impl->mode(fx.radius >= 0 ? 10 : fx.dust >= 0 ? 12 : fx.edge_aa ? 8 : 15);
@@ -3925,6 +4308,19 @@ bool GlCanvas::fillFan(Vec2 center, const Vec2* rim, std::size_t count, Color co
         return std::array<TextVert, 2>{vert({point.x - dx * step, point.y - dy * step}, 1),
                                       vert({point.x + dx * step, point.y + dy * step}, 0)};
     };
+    DrawHash hash;
+    hash.add(center).add(color).add(count);
+    float left = center.x, top = center.y, right = center.x, bottom = center.y;
+    for (std::size_t i = 0; i < count; i++) {
+        hash.add(rim[i]);
+        left = std::min(left, rim[i].x);
+        top = std::min(top, rim[i].y);
+        right = std::max(right, rim[i].x);
+        bottom = std::max(bottom, rim[i].y);
+    }
+    // The coverage ramp extends half a pixel past the rim.
+    const float ramp = 1 / gl.density;
+    gl.mark({left - ramp, top - ramp, right - left + 2 * ramp, bottom - top + 2 * ramp}, hash);
     gl.clear_only = false;
     const auto hub = vert(center, 1);
     auto prev = edge(rim[count - 1]);

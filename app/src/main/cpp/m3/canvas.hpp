@@ -81,6 +81,8 @@ public:
     virtual ~ImageTex() = default;
     virtual std::uint32_t name() const = 0;
     virtual bool bottom_up() const { return false; }
+    // True only when the texels cannot change while this object lives.
+    virtual bool fixed() const { return false; }
 };
 
 // CPU images contain immutable straight-alpha sRGB RGBA8 pixels. GPU images
@@ -255,6 +257,13 @@ struct BlurSpec {
     std::array<float, 4> corners{{-1, -1, -1, -1}};
     BlurTone tone = BlurTone::Scene;
 };
+
+// App-wide switch. Off, backdrop and drawBlur report a nonzero blur as
+// unavailable, so every caller draws its plain fill instead.
+inline bool& glass_on() {
+    static bool on = true;
+    return on;
+}
 
 inline Color mix(Color a, Color b, float t) {
     t = std::max(0.f, std::min(1.f, t));

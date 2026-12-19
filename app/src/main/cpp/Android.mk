@@ -37,7 +37,8 @@ M3_COLOR_FILES := $(wildcard $(LOCAL_PATH)/m3/vendor/material/cpp/*/*.cc)
 LOCAL_SRC_FILES += $(patsubst $(LOCAL_PATH)/%,%,$(M3_COLOR_FILES))
 LOCAL_C_INCLUDES := $(LOCAL_PATH) $(LOCAL_PATH)/m3/vendor $(LOCAL_PATH)/m3/vendor/material
 LOCAL_EXPORT_C_INCLUDES := $(LOCAL_PATH)
-LOCAL_EXPORT_LDLIBS := -lGLESv3 -lEGL -ldl
+# liblog carries the report of UI declared outside composition.
+LOCAL_EXPORT_LDLIBS := -lGLESv3 -lEGL -ldl -llog
 LOCAL_CPPFLAGS := -std=c++17 -Wall -Wextra
 LOCAL_STATIC_LIBRARIES := m3ft m3hb m3bidi
 include $(BUILD_STATIC_LIBRARY)

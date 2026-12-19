@@ -9,6 +9,9 @@
 #include <m3/text_mark.hpp>
 #include <m3/text_utf.hpp>
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <deque>
@@ -21,10 +24,21 @@
 #include <vector>
 
 #ifdef __ANDROID__
+#include <android/log.h>
+#include <cstdint>
+#include <cstring>
 #include <dlfcn.h>
+#include <unwind.h>
 #endif
 
+#include <cstdio>
+
 namespace m3 {
+
+// Profiling hook: names each animation key and state write that asks for
+// another composition, and each composition. Hosts install it while timing.
+static std::function<void(const std::string&)> motion_note;
+void traceMotion(std::function<void(const std::string&)> note) { motion_note = std::move(note); }
 
 namespace detail {
 struct Life;
@@ -58,6 +72,9 @@ struct LazyData {
     std::weak_ptr<Signal> signal;
     StateObservers index_observers, offset_observers, backward_observers, forward_observers;
     StateObservers scrolling_observers, layout_observers, first_watch, last_watch;
+    // Coarse layout readers, and when they last caught up while scrolling.
+    StateObservers calm_watch;
+    double calm_at = 0;
     double position = 0;
     float maximum = 0, viewport = 0, average = 56, spacing = 0, alignment = 0;
     double measured_total = 0;
@@ -156,164 +173,287 @@ Brush Brush::verticalGradient(Color from, Color to) {
 Brush Brush::horizontalGradient(Color from, Color to) {
     return linearGradient({{0, from}, {1, to}}, {0, 0.5f}, {1, 0.5f});
 }
-Modifier Modifier::padding(float all) const { return padding(all, all); }
-Modifier Modifier::padding(float horizontal, float vertical) const {
+Modifier Modifier::padding(float all) const& { return padding(all, all); }
+Modifier Modifier::padding(float all) && { return std::move(*this).padding(all, all); }
+Modifier Modifier::padding(float horizontal, float vertical) const& {
+    return Modifier(*this).padding(horizontal, vertical);
+}
+Modifier Modifier::padding(float horizontal, float vertical) && {
     valid(horizontal, "padding"); valid(vertical, "padding");
-    auto copy = *this; copy.pad_x = horizontal; copy.pad_y = vertical; copy.pad_set = true; return copy;
+    auto& copy = *this; copy.pad_x = horizontal; copy.pad_y = vertical; copy.pad_set = true; return std::move(copy);
 }
-Modifier Modifier::width(float value) const {
-    valid(value, "width"); auto copy = *this; copy.req_w = value; return copy;
+Modifier Modifier::width(float value) const& {
+    return Modifier(*this).width(value);
 }
-Modifier Modifier::height(float value) const {
-    valid(value, "height"); auto copy = *this; copy.req_h = value; return copy;
+Modifier Modifier::width(float value) && {
+    valid(value, "width"); auto& copy = *this; copy.req_w = value; return std::move(copy);
 }
-Modifier Modifier::aspectRatio(float ratio, bool matchHeightFirst) const {
+Modifier Modifier::height(float value) const& {
+    return Modifier(*this).height(value);
+}
+Modifier Modifier::height(float value) && {
+    valid(value, "height"); auto& copy = *this; copy.req_h = value; return std::move(copy);
+}
+Modifier Modifier::aspectRatio(float ratio, bool matchHeightFirst) const& {
+    return Modifier(*this).aspectRatio(ratio, matchHeightFirst);
+}
+Modifier Modifier::aspectRatio(float ratio, bool matchHeightFirst) && {
     if (!std::isfinite(ratio) || ratio <= 0)
         throw std::invalid_argument("aspect ratio must be positive");
-    auto copy = *this;
+    auto& copy = *this;
     copy.aspect_ratio = ratio;
     copy.aspect_height_first = matchHeightFirst;
-    return copy;
+    return std::move(copy);
 }
-Modifier Modifier::visualHeight(float value) const {
-    valid(value, "visual height"); auto copy = *this; copy.visual_h = value; return copy;
+Modifier Modifier::visualHeight(float value) const& {
+    return Modifier(*this).visualHeight(value);
 }
-Modifier Modifier::visualSize(float width, float height) const {
-    valid(width, "visual width"); auto copy = visualHeight(height); copy.visual_w = width; return copy;
+Modifier Modifier::visualHeight(float value) && {
+    valid(value, "visual height"); auto& copy = *this; copy.visual_h = value; return std::move(copy);
 }
-Modifier Modifier::visualOffset(float x, float y) const {
+Modifier Modifier::visualSize(float width, float height) const& {
+    return Modifier(*this).visualSize(width, height);
+}
+Modifier Modifier::visualSize(float width, float height) && {
+    valid(width, "visual width"); auto copy = std::move(*this).visualHeight(height); copy.visual_w = width; return copy;
+}
+Modifier Modifier::visualOffset(float x, float y) const& {
+    return Modifier(*this).visualOffset(x, y);
+}
+Modifier Modifier::visualOffset(float x, float y) && {
     if (!std::isfinite(x) || !std::isfinite(y)) throw std::invalid_argument("visual offset");
-    auto copy = *this; copy.visual_x = x; copy.visual_y = y; return copy;
+    auto& copy = *this; copy.visual_x = x; copy.visual_y = y; return std::move(copy);
 }
-Modifier Modifier::minSize(float width, float height) const {
+Modifier Modifier::minSize(float width, float height) const& {
+    return Modifier(*this).minSize(width, height);
+}
+Modifier Modifier::minSize(float width, float height) && {
     valid(width, "minimum width"); valid(height, "minimum height");
-    auto copy = *this; copy.min_w = width; copy.min_h = height; return copy;
+    auto& copy = *this; copy.min_w = width; copy.min_h = height; return std::move(copy);
 }
-Modifier Modifier::widthIn(float minimum, float maximum) const {
+Modifier Modifier::widthIn(float minimum, float maximum) const& {
+    return Modifier(*this).widthIn(minimum, maximum);
+}
+Modifier Modifier::widthIn(float minimum, float maximum) && {
     valid(minimum, "minimum width"); valid(maximum, "maximum width");
     if (maximum < minimum) throw std::invalid_argument("maximum width is less than minimum width");
-    auto copy = *this; copy.min_w = minimum; copy.max_w = maximum; return copy;
+    auto& copy = *this; copy.min_w = minimum; copy.max_w = maximum; return std::move(copy);
 }
-Modifier Modifier::heightIn(float minimum, float maximum) const {
+Modifier Modifier::heightIn(float minimum, float maximum) const& {
+    return Modifier(*this).heightIn(minimum, maximum);
+}
+Modifier Modifier::heightIn(float minimum, float maximum) && {
     valid(minimum, "minimum height"); valid(maximum, "maximum height");
     if (maximum < minimum) throw std::invalid_argument("maximum height is less than minimum height");
-    auto copy = *this; copy.min_h = minimum; copy.max_h = maximum; return copy;
+    auto& copy = *this; copy.min_h = minimum; copy.max_h = maximum; return std::move(copy);
 }
-Modifier Modifier::size(float width, float height) const { return this->width(width).height(height); }
-Modifier Modifier::fillMaxWidth() const { return fillMaxWidth(1); }
-Modifier Modifier::fillMaxWidth(float fraction) const {
+Modifier Modifier::size(float width, float height) const& { return this->width(width).height(height); }
+Modifier Modifier::size(float width, float height) && { return std::move(*this).width(width).height(height); }
+Modifier Modifier::fillMaxWidth() const& { return fillMaxWidth(1); }
+Modifier Modifier::fillMaxWidth() && { return std::move(*this).fillMaxWidth(1); }
+Modifier Modifier::fillMaxWidth(float fraction) const& {
+    return Modifier(*this).fillMaxWidth(fraction);
+}
+Modifier Modifier::fillMaxWidth(float fraction) && {
     if (!std::isfinite(fraction) || fraction < 0 || fraction > 1)
         throw std::invalid_argument("width fraction must be within [0,1]");
-    auto copy = *this; copy.fill_w = true; copy.fill_w_fraction = fraction; return copy;
+    auto& copy = *this; copy.fill_w = true; copy.fill_w_fraction = fraction; return std::move(copy);
 }
-Modifier Modifier::fillMaxHeight() const { return fillMaxHeight(1); }
-Modifier Modifier::fillMaxHeight(float fraction) const {
+Modifier Modifier::fillMaxHeight() const& { return fillMaxHeight(1); }
+Modifier Modifier::fillMaxHeight() && { return std::move(*this).fillMaxHeight(1); }
+Modifier Modifier::fillMaxHeight(float fraction) const& {
+    return Modifier(*this).fillMaxHeight(fraction);
+}
+Modifier Modifier::fillMaxHeight(float fraction) && {
     if (!std::isfinite(fraction) || fraction < 0 || fraction > 1)
         throw std::invalid_argument("height fraction must be within [0,1]");
-    auto copy = *this; copy.fill_h = true; copy.fill_h_fraction = fraction; return copy;
+    auto& copy = *this; copy.fill_h = true; copy.fill_h_fraction = fraction; return std::move(copy);
 }
-Modifier Modifier::fillMaxSize() const { return fillMaxWidth().fillMaxHeight(); }
-Modifier Modifier::weight(float value, bool fill) const {
+Modifier Modifier::fillMaxSize() const& { return fillMaxWidth().fillMaxHeight(); }
+Modifier Modifier::fillMaxSize() && { return std::move(*this).fillMaxWidth().fillMaxHeight(); }
+Modifier Modifier::weight(float value, bool fill) const& {
+    return Modifier(*this).weight(value, fill);
+}
+Modifier Modifier::weight(float value, bool fill) && {
     valid(value, "weight");
-    auto copy = *this;
+    auto& copy = *this;
     copy.flex = value;
     copy.flex_fill = fill;
-    return copy;
+    return std::move(copy);
 }
-Modifier Modifier::scrollable() const { auto copy = *this; copy.scroll = true; return copy; }
-Modifier Modifier::verticalScroll(const ScrollState& state, bool reveal_focus) const {
+Modifier Modifier::scrollable() const& {
+    return Modifier(*this).scrollable();
+}
+Modifier Modifier::scrollable() && { auto& copy = *this; copy.scroll = true; return std::move(copy); }
+Modifier Modifier::verticalScroll(const ScrollState& state, bool reveal_focus) const& {
+    return Modifier(*this).verticalScroll(std::move(state), reveal_focus);
+}
+Modifier Modifier::verticalScroll(const ScrollState& state, bool reveal_focus) && {
     if (!state.data) throw std::invalid_argument("empty scroll state");
-    auto copy = scrollable();
+    auto copy = std::move(*this).scrollable();
     copy.scroll_horizontal = false;
     copy.scroll_data = state.data;
     copy.reveal_focus = reveal_focus;
     return copy;
 }
-Modifier Modifier::horizontalScroll(const ScrollState& state) const {
+Modifier Modifier::horizontalScroll(const ScrollState& state) const& {
+    return Modifier(*this).horizontalScroll(std::move(state));
+}
+Modifier Modifier::horizontalScroll(const ScrollState& state) && {
     if (!state.data) throw std::invalid_argument("empty scroll state");
-    auto copy = scrollable(); copy.scroll_horizontal = true; copy.scroll_data = state.data; return copy;
+    auto copy = std::move(*this).scrollable(); copy.scroll_horizontal = true; copy.scroll_data = state.data; return copy;
 }
-Modifier Modifier::key(std::string value) const {
+Modifier Modifier::key(std::string value) const& {
+    return Modifier(*this).key(std::move(value));
+}
+Modifier Modifier::key(std::string value) && {
     if (value.empty()) throw std::invalid_argument("empty node key");
-    auto copy = *this; copy.tag = std::move(value); return copy;
+    auto& copy = *this; copy.tag = std::move(value); return std::move(copy);
 }
-Modifier Modifier::background(Color value) const {
-    auto copy = *this; copy.fill = value; copy.brush.reset(); return copy;
+Modifier Modifier::background(Color value) const& {
+    return Modifier(*this).background(value);
 }
-Modifier Modifier::background(Brush value) const {
-    auto copy = *this; copy.fill = {0, 0, 0, -1};
+Modifier Modifier::background(Color value) && {
+    auto& copy = *this; copy.fill = value; copy.brush.reset(); return std::move(copy);
+}
+Modifier Modifier::background(Brush value) const& {
+    return Modifier(*this).background(std::move(value));
+}
+Modifier Modifier::background(Brush value) && {
+    auto& copy = *this; copy.fill = {0, 0, 0, -1};
     copy.brush = std::move(value);
-    return copy;
+    return std::move(copy);
 }
-Modifier Modifier::contentColor(Color value) const { auto copy = *this; copy.ink = value; return copy; }
-Modifier Modifier::border(Color color, float width) const {
-    valid(width, "border width"); auto copy = *this; copy.stroke = color; copy.stroke_width = width;
-    copy.stroke_brush.reset(); return copy;
+Modifier Modifier::contentColor(Color value) const& {
+    return Modifier(*this).contentColor(value);
 }
-Modifier Modifier::border(Brush brush, float width) const {
+Modifier Modifier::contentColor(Color value) && { auto& copy = *this; copy.ink = value; return std::move(copy); }
+Modifier Modifier::border(Color color, float width) const& {
+    return Modifier(*this).border(color, width);
+}
+Modifier Modifier::border(Color color, float width) && {
+    valid(width, "border width"); auto& copy = *this; copy.stroke = color; copy.stroke_width = width;
+    copy.stroke_brush.reset(); return std::move(copy);
+}
+Modifier Modifier::border(Brush brush, float width) const& {
+    return Modifier(*this).border(std::move(brush), width);
+}
+Modifier Modifier::border(Brush brush, float width) && {
     valid(width, "border width");
     if (brush.radial) throw std::invalid_argument("border requires a linear gradient");
-    auto copy = *this; copy.stroke_brush = std::move(brush); copy.stroke_width = width;
-    return copy;
+    auto& copy = *this; copy.stroke_brush = std::move(brush); copy.stroke_width = width;
+    return std::move(copy);
 }
-Modifier Modifier::radius(float value) const {
-    valid(value, "radius"); auto copy = *this; copy.corner = value; copy.radii.fill(-1); return copy;
+Modifier Modifier::radius(float value) const& {
+    return Modifier(*this).radius(value);
 }
-Modifier Modifier::corners(float top_left, float top_right, float bottom_right, float bottom_left) const {
+Modifier Modifier::radius(float value) && {
+    valid(value, "radius"); auto& copy = *this; copy.corner = value; copy.radii.fill(-1); return std::move(copy);
+}
+Modifier Modifier::corners(float top_left, float top_right, float bottom_right, float bottom_left) const& {
+    return Modifier(*this).corners(top_left, top_right, bottom_right, bottom_left);
+}
+Modifier Modifier::corners(float top_left, float top_right, float bottom_right, float bottom_left) && {
     valid(top_left, "top left radius"); valid(top_right, "top right radius");
     valid(bottom_right, "bottom right radius"); valid(bottom_left, "bottom left radius");
-    auto copy = *this; copy.radii = {{top_left, top_right, bottom_right, bottom_left}}; return copy;
+    auto& copy = *this; copy.radii = {{top_left, top_right, bottom_right, bottom_left}}; return std::move(copy);
 }
-Modifier Modifier::elevation(float value) const {
-    valid(value, "elevation"); auto copy = *this; copy.elev = value; return copy;
+Modifier Modifier::elevation(float value) const& {
+    return Modifier(*this).elevation(value);
 }
-Modifier Modifier::clickable(Action click, bool enabled) const {
-    auto copy = *this; copy.click = std::move(click); copy.click_on = enabled; return copy;
+Modifier Modifier::elevation(float value) && {
+    valid(value, "elevation"); auto& copy = *this; copy.elev = value; return std::move(copy);
 }
-Modifier Modifier::gestures(Gestures events) const {
-    auto copy = *this; copy.gesture = std::move(events); return copy;
+Modifier Modifier::clickable(Action click, bool enabled) const& {
+    return Modifier(*this).clickable(std::move(click), enabled);
+}
+Modifier Modifier::clickable(Action click, bool enabled) && {
+    auto& copy = *this; copy.click = std::move(click); copy.click_on = enabled; return std::move(copy);
+}
+Modifier Modifier::gestures(Gestures events) const& {
+    return Modifier(*this).gestures(std::move(events));
+}
+Modifier Modifier::gestures(Gestures events) && {
+    auto& copy = *this; copy.gesture = std::move(events); return std::move(copy);
 }
 Modifier Modifier::nestedScroll(std::function<float(float)> pre,
-                                std::function<float(float)> post, Action stop) const {
-    auto copy = *this;
+                                std::function<float(float)> post, Action stop) const& {
+    return Modifier(*this).nestedScroll(std::move(pre), std::move(post), std::move(stop));
+}
+Modifier Modifier::nestedScroll(std::function<float(float)> pre,
+                                std::function<float(float)> post, Action stop) && {
+    auto& copy = *this;
     copy.pre_scroll = std::move(pre); copy.post_scroll = std::move(post);
     copy.scroll_stop = std::move(stop);
-    return copy;
+    return std::move(copy);
 }
-Modifier Modifier::scrollChain(bool enabled) const {
-    auto copy = *this; copy.scroll_chain = enabled; return copy;
+Modifier Modifier::scrollChain(bool enabled) const& {
+    return Modifier(*this).scrollChain(enabled);
 }
-Modifier Modifier::preserveFocus() const {
-    auto copy = *this; copy.preserve_focus = true; return copy;
+Modifier Modifier::scrollChain(bool enabled) && {
+    auto& copy = *this; copy.scroll_chain = enabled; return std::move(copy);
 }
-Modifier Modifier::alpha(float value) const {
-    valid(value, "alpha"); auto copy = *this; copy.opacity = std::min(1.f, value); return copy;
+Modifier Modifier::preserveFocus() const& {
+    return Modifier(*this).preserveFocus();
 }
-Modifier Modifier::scale(float value) const {
+Modifier Modifier::preserveFocus() && {
+    auto& copy = *this; copy.preserve_focus = true; return std::move(copy);
+}
+Modifier Modifier::alpha(float value) const& {
+    return Modifier(*this).alpha(value);
+}
+Modifier Modifier::alpha(float value) && {
+    valid(value, "alpha"); auto& copy = *this; copy.opacity = std::min(1.f, value); return std::move(copy);
+}
+Modifier Modifier::scale(float value) const& {
+    return Modifier(*this).scale(value);
+}
+Modifier Modifier::scale(float value) && {
     if (!std::isfinite(value) || value <= 0) throw std::invalid_argument("scale");
-    auto copy = *this; copy.magnify = value; return copy;
+    auto& copy = *this; copy.magnify = value; return std::move(copy);
 }
-Modifier Modifier::drawFrom(Rect source, float remaining) const {
+Modifier Modifier::drawFrom(Rect source, float remaining) const& {
+    return Modifier(*this).drawFrom(std::move(source), remaining);
+}
+Modifier Modifier::drawFrom(Rect source, float remaining) && {
     if (!std::isfinite(source.x) || !std::isfinite(source.y) || !std::isfinite(source.w) ||
         !std::isfinite(source.h) || source.w <= 0 || source.h <= 0 || !std::isfinite(remaining) ||
         remaining < 0 || remaining > 1)
         throw std::invalid_argument("paint placement");
-    auto copy = *this;
+    auto& copy = *this;
     copy.from_box = source;
     copy.from_part = remaining;
-    return copy;
+    return std::move(copy);
 }
-Modifier Modifier::offset(float x, float y) const {
+Modifier Modifier::offset(float x, float y) const& {
+    return Modifier(*this).offset(x, y);
+}
+Modifier Modifier::offset(float x, float y) && {
     if (!std::isfinite(x) || !std::isfinite(y)) throw std::invalid_argument("offset");
-    auto copy = *this; copy.shift_x = x; copy.shift_y = y; return copy;
+    auto& copy = *this; copy.shift_x = x; copy.shift_y = y; return std::move(copy);
 }
-Modifier Modifier::clip() const { auto copy = *this; copy.clipped = true; return copy; }
-Modifier Modifier::input(bool allowed) const { auto copy = *this; copy.input_on = allowed; return copy; }
-Modifier Modifier::hitBlock() const { auto copy = *this; copy.hit_block = true; return copy; }
-Modifier Modifier::align(Alignment value) const {
-    auto copy = *this; copy.child_alignment = value; copy.align_set = true; return copy;
+Modifier Modifier::clip() const& {
+    return Modifier(*this).clip();
 }
-Modifier Modifier::center() const { auto copy = *this; copy.centered = true; return copy; }
+Modifier Modifier::clip() && { auto& copy = *this; copy.clipped = true; return std::move(copy); }
+Modifier Modifier::input(bool allowed) const& {
+    return Modifier(*this).input(allowed);
+}
+Modifier Modifier::input(bool allowed) && { auto& copy = *this; copy.input_on = allowed; return std::move(copy); }
+Modifier Modifier::hitBlock() const& {
+    return Modifier(*this).hitBlock();
+}
+Modifier Modifier::hitBlock() && { auto& copy = *this; copy.hit_block = true; return std::move(copy); }
+Modifier Modifier::align(Alignment value) const& {
+    return Modifier(*this).align(value);
+}
+Modifier Modifier::align(Alignment value) && {
+    auto& copy = *this; copy.child_alignment = value; copy.align_set = true; return std::move(copy);
+}
+Modifier Modifier::center() const& {
+    return Modifier(*this).center();
+}
+Modifier Modifier::center() && { auto& copy = *this; copy.centered = true; return std::move(copy); }
 
 class PaintCanvas final : public Canvas {
 public:
@@ -821,7 +961,8 @@ struct Build {
     Slots* slots;
     std::shared_ptr<detail::Signal> signal;
     std::shared_ptr<detail::TaskClock> task_clock;
-    std::unordered_set<std::string> used;
+    // Slots claimed in this build carry this pass.
+    std::uint64_t pass = 0;
     std::unordered_set<std::string>* ids = nullptr;
     std::function<Size(Node&, float, float)> measure;
     std::vector<std::string> retained_scopes;
@@ -860,14 +1001,46 @@ struct Build {
     bool input = true, prefetch = true;
     TextStyle text_style;
     std::string snack_host;
+    // The previous composition, from which unchanged rows may be moved.
+    Node* last_root = nullptr;
+    const std::deque<Scheme>* last_palettes = nullptr;
+    bool reuse = false;
 };
 thread_local Build* current = nullptr;
 thread_local std::weak_ptr<detail::Signal> read_override;
+#ifdef __ANDROID__
+// Names the code that declared UI outside composition: library offsets for llvm-symbolizer.
+void log_callers() {
+    int depth = 0;
+    _Unwind_Backtrace([](_Unwind_Context* frame, void* arg) {
+        auto& at = *static_cast<int*>(arg);
+        const auto pc = _Unwind_GetIP(frame);
+        Dl_info info{};
+        if (pc && dladdr(reinterpret_cast<void*>(pc), &info) && info.dli_fname) {
+            const char* name = std::strrchr(info.dli_fname, '/');
+            __android_log_print(ANDROID_LOG_ERROR, "m3cpp", "Outside composition #%d %s+0x%zx", at,
+                                name ? name + 1 : info.dli_fname,
+                                static_cast<std::size_t>(pc - reinterpret_cast<std::uintptr_t>(info.dli_fbase)));
+        }
+        return ++at < 24 ? _URC_NO_REASON : _URC_END_OF_STACK;
+    }, &depth);
+}
+#endif
 Build& context() {
-    if (!current) throw std::logic_error("UI declarations require Engine::setContent composition");
+    if (!current) {
+#ifdef __ANDROID__
+        log_callers();
+#endif
+        throw std::logic_error("UI declarations require Engine::setContent composition");
+    }
     return *current;
 }
 std::string token(const std::string& text) { return std::to_string(text.size()) + ":" + text; }
+// Pass numbers start above zero, the stamp of a slot no build has claimed.
+std::uint64_t next_pass() {
+    static std::atomic<std::uint64_t> last{0};
+    return ++last;
+}
 struct Guard {
     Build* previous;
     explicit Guard(Build& build) : previous(current) { current = &build; }
@@ -1635,6 +1808,26 @@ std::pair<double, double> fling_curve(double time) {
 namespace detail {
 double frameTime() { return context().now; }
 std::weak_ptr<Signal> compositionSignal() { return context().signal; }
+namespace {
+// Set while list position observers are invalidated.
+thread_local bool scroll_cause = false;
+}
+// Marks a composition dirty. Only list scrolling keeps its rows reusable.
+// A row's signal passes every mark to the composition that holds the row.
+void mark_dirty(Signal& signal, bool scroll = false) noexcept {
+    signal.dirty = true;
+    if (!scroll) signal.only_scroll = false;
+    if (auto up = signal.parent.lock()) {
+        up->dirty = true;
+        if (!scroll) up->only_scroll = false;
+        up->wake.notify();
+    }
+}
+void list_notify(const StateObservers& observers) noexcept {
+    scroll_cause = true;
+    observers.invalidate();
+    scroll_cause = false;
+}
 std::weak_ptr<Signal> currentSignal() noexcept {
     if (auto live = read_override.lock()) return live;
     return current ? std::weak_ptr<Signal>(current->signal) : std::weak_ptr<Signal>{};
@@ -1651,18 +1844,36 @@ void captureStateReads(const std::weak_ptr<Signal>& signal,
     read_override = previous;
 }
 void invalidateSignal(const std::weak_ptr<Signal>& signal) noexcept {
-    if (auto live = signal.lock()) { live->dirty = true; live->wake.notify(); }
+    auto live = signal.lock();
+    if (!live) return;
+    if (motion_note) {
+        char where[48];
+        std::snprintf(where, sizeof where, "set %p %p", __builtin_return_address(0), __builtin_return_address(1));
+        motion_note(where);
+    }
+    mark_dirty(*live, scroll_cause);
+    live->wake.notify();
 }
 std::pair<std::shared_ptr<Slot>, std::weak_ptr<Signal>> remember_slot(
     const std::string& key, std::type_index type,
     const std::function<std::shared_ptr<Slot>()>& create) {
     if (key.empty()) throw std::invalid_argument("empty state key");
     auto& build = context();
-    std::string id = build.node->id + "/" + build.scope + "s" + token(key);
-    if (!build.used.insert(id).second) throw std::logic_error("duplicate remember key: " + key);
+    // Bubbles look up dozens of slots each frame; reuse one buffer for their ids.
+    thread_local std::string id;
+    id.clear();
+    id.append(build.node->id).append("/").append(build.scope).append("s");
+    id.append(std::to_string(key.size())).append(":").append(key);
     auto found = build.slots->find(id);
-    if (found == build.slots->end()) found = build.slots->emplace(id, create()).first;
-    if (found->second->type() != type) throw std::logic_error("remember type changed: " + key);
+    if (found == build.slots->end()) {
+        std::string fresh = id;
+        auto made = create();
+        found = build.slots->emplace(std::move(fresh), std::move(made)).first;
+    }
+    auto& slot = *found->second;
+    if (slot.pass == build.pass) throw std::logic_error("duplicate remember key: " + key);
+    slot.pass = build.pass;
+    if (slot.type() != type) throw std::logic_error("remember type changed: " + key);
     return {found->second, build.signal};
 }
 std::pair<std::shared_ptr<Slot>, std::weak_ptr<Signal>> remember_positional(
@@ -1670,9 +1881,10 @@ std::pair<std::shared_ptr<Slot>, std::weak_ptr<Signal>> remember_positional(
     auto& build = context();
     const auto path = build.node->id + "/" + build.scope + "p";
     const auto id = path + std::to_string(build.ordinals[path]++);
-    if (!build.used.insert(id).second) throw std::logic_error("duplicate positional state");
     auto found = build.slots->find(id);
     if (found == build.slots->end()) found = build.slots->emplace(id, create()).first;
+    if (found->second->pass == build.pass) throw std::logic_error("duplicate positional state");
+    found->second->pass = build.pass;
     if (found->second->type() != type) throw std::logic_error("positional remember type changed");
     return {found->second, build.signal};
 }
@@ -1989,7 +2201,10 @@ template<class T> T animate(T target, const std::string& key, float duration, co
         tween.from = tween.goal = tween.value = target;
         tween.started = build.now - tween.duration;
     }
-    if (!equal(tween.value, target)) build.signal->recompose_on_frame = true;
+    if (!equal(tween.value, target)) {
+        build.signal->recompose_on_frame = true;
+        if (motion_note) motion_note(key);
+    }
     return tween.value;
 }
 }
@@ -2080,7 +2295,10 @@ float animateFloatAsState(float target, const std::string& key, SpringSpec spec)
     }
     if (build.snap) motion.spring.snap(target);
     motion.running = motion.spring.advance(dt);
-    if (motion.running) build.signal->recompose_on_frame = true;
+    if (motion.running) {
+        build.signal->recompose_on_frame = true;
+        if (motion_note) motion_note("spring:" + key);
+    }
     return static_cast<float>(motion.spring.value());
 }
 Color animateColorAsState(Color target, const std::string& key, float duration) {
@@ -2816,6 +3034,18 @@ struct Life {
 namespace detail {
 struct LazyItem {
     Slots slots;
+    // What the row declared when last composed, replayed while it is reused.
+    struct Memo {
+        bool ok = false;
+        std::uint64_t stamp = 0, env = 0;
+        std::size_t palette = 0;
+        std::shared_ptr<Signal> watch;
+        std::vector<Build::Effect> effects;
+        std::vector<Build::BackEntry> backs;
+        std::vector<Build::TaskEntry> tasks;
+        std::vector<std::pair<std::string, CoroutineScope>> groups;
+        bool vis_on = false;
+    } memo;
 };
 }
 namespace {
@@ -2922,13 +3152,13 @@ void lazy_scroll(detail::LazyData& state, float position) {
     auto signal = state.signal.lock();
     if (signal && ((state.observe_index && state.first != old_first) ||
                    (state.observe_offset && state.first_offset != old_offset)))
-        signal->dirty = true;
-    if (state.first != old_first) state.index_observers.invalidate();
-    if (state.first_offset != old_offset) state.offset_observers.invalidate();
+        mark_dirty(*signal, true);
+    if (state.first != old_first) list_notify(state.index_observers);
+    if (state.first_offset != old_offset) list_notify(state.offset_observers);
     state.can_backward = state.position > 0;
     state.can_forward = state.position + .001 < state.maximum;
-    if (old_backward != state.can_backward) state.backward_observers.invalidate();
-    if (old_forward != state.can_forward) state.forward_observers.invalidate();
+    if (old_backward != state.can_backward) list_notify(state.backward_observers);
+    if (old_forward != state.can_forward) list_notify(state.forward_observers);
     LazyLayoutInfo info;
     info.totalItemsCount = state.keys.size();
     info.viewportSize = state.viewport;
@@ -2967,9 +3197,14 @@ void lazy_scroll(detail::LazyData& state, float position) {
             info.visibleItemsInfo.empty() != state.layout_info.visibleItemsInfo.empty();
         const bool last_changed = last_index(info) != last_index(state.layout_info);
         state.layout_info = std::move(info);
-        if (first_changed) state.first_watch.invalidate();
-        if (last_changed) state.last_watch.invalidate();
-        state.layout_observers.invalidate();
+        if (first_changed) list_notify(state.first_watch);
+        if (last_changed) list_notify(state.last_watch);
+        list_notify(state.layout_observers);
+        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (!state.scrolling || now - state.calm_at >= .15) {
+            state.calm_at = now;
+            list_notify(state.calm_watch);
+        }
     }
 }
 constexpr std::size_t lazy_limit = 120;
@@ -2994,6 +3229,55 @@ std::pair<std::size_t, std::size_t> lazy_window(const detail::LazyData& state,
     return {first, std::max(first + 1, last)};
 }
 
+Node* find_node(Node& node, const std::string& id) {
+    if (node.id == id) return &node;
+    for (auto& child : node.children)
+        if (auto* found = find_node(child, id)) return found;
+    return nullptr;
+}
+std::uint64_t mix_stamp(std::uint64_t hash, std::string_view text) {
+    for (const unsigned char ch : text) hash = (hash ^ ch) * 1099511628211ull;
+    return (hash ^ 0xff) * 1099511628211ull;
+}
+// Rows show their neighbors' grouping and dates, so neighbor keys join the stamp.
+std::uint64_t row_stamp(std::uint64_t stamp, const std::vector<std::string>& keys, std::size_t index) {
+    if (!stamp) return 0;
+    auto hash = mix_stamp(1469598103934665603ull ^ stamp, keys[index]);
+    hash = mix_stamp(hash, index ? std::string_view(keys[index - 1]) : std::string_view("<"));
+    hash = mix_stamp(hash, index + 1 < keys.size() ? std::string_view(keys[index + 1]) : std::string_view(">"));
+    return hash | 1;
+}
+std::uint64_t row_env(const Build& build) {
+    std::uint64_t hash = 1469598103934665603ull;
+    for (const float value : {build.density, build.font_scale, build.safe_top, build.window.w, build.window.h,
+                              build.full_window.w, build.full_window.h, build.opacity})
+        hash = (hash ^ std::hash<float>{}(value)) * 1099511628211ull;
+    hash = (hash ^ (build.input ? 1 : 2) ^ (build.prefetch ? 4 : 8)) * 1099511628211ull;
+    return hash;
+}
+// Moves an unchanged row out of the previous composition and replays what it declared.
+bool reuse_row(Build& build, detail::LazyItem& stored, std::uint64_t stamp, Node* old_list, Node& item) {
+    auto& memo = stored.memo;
+    if (!old_list || !memo.ok || memo.stamp != stamp || !memo.watch || memo.watch->dirty ||
+        memo.env != row_env(build)) return false;
+    const auto old = std::find_if(old_list->children.begin(), old_list->children.end(),
+                                  [&](const Node& row) { return row.id == item.id; });
+    if (old == old_list->children.end()) return false;
+    const auto index = item.lazy_index;
+    const auto palette = item.palette;
+    item = std::move(*old);
+    item.lazy_index = index;
+    std::unordered_map<std::size_t, std::size_t> palettes{{memo.palette, palette}};
+    remap(item, *build.last_palettes, *build.palettes, palettes);
+    for (const auto& child : item.children) keep_ids(child, *build.ids);
+    build.back_handlers.insert(build.back_handlers.end(), memo.backs.begin(), memo.backs.end());
+    build.vis_on |= memo.vis_on;
+    build.effects.insert(build.effects.end(), memo.effects.begin(), memo.effects.end());
+    build.tasks.insert(build.tasks.end(), memo.tasks.begin(), memo.tasks.end());
+    build.task_groups.insert(build.task_groups.end(), memo.groups.begin(), memo.groups.end());
+    memo.palette = palette;
+    return true;
+}
 bool has_lazy(const Node& node) {
     return node.lazy || std::any_of(node.children.begin(), node.children.end(), has_lazy);
 }
@@ -3032,6 +3316,13 @@ float LazyListState::scrollOffset() const {
 LazyLayoutInfo LazyListState::layoutInfo() const {
     if (!data) return {};
     data->layout_observers.observe();
+    return data->layout_info;
+}
+LazyLayoutInfo LazyListState::coarseLayout() const {
+    if (!data) return {};
+    data->calm_watch.observe();
+    // Stopping a scroll invalidates these, so the final layout is read.
+    data->scrolling_observers.observe();
     return data->layout_info;
 }
 std::string LazyListState::itemKey(std::size_t index) const {
@@ -3074,7 +3365,7 @@ void LazyListState::scrollToItem(std::size_t index, float offset) const {
     data->want_end = false;
     data->request_index = index;
     data->request_offset = offset;
-    if (auto signal = data->signal.lock()) signal->dirty = true;
+    if (auto signal = data->signal.lock()) mark_dirty(*signal, true);
 }
 void LazyListState::snap_end(std::size_t index) const {
     scrollToItem(index);
@@ -3106,9 +3397,9 @@ void LazyListState::seek_item(std::size_t index, float offset, Action on_done) c
     data->request = false;
     if (!data->scrolling) {
         data->scrolling = true;
-        data->scrolling_observers.invalidate();
+        list_notify(data->scrolling_observers);
     }
-    if (auto signal = data->signal.lock()) signal->dirty = true;
+    if (auto signal = data->signal.lock()) mark_dirty(*signal, true);
 }
 LazyListState rememberLazyListState(const std::string& key, std::size_t index, float offset) {
     if (key.empty()) throw std::invalid_argument("empty lazy list state key");
@@ -3171,6 +3462,17 @@ void LazyListScope::compose_item(std::size_t index) const {
         }
     }
     throw std::out_of_range("lazy item index");
+}
+std::uint64_t LazyListScope::item_stamp(std::size_t index) const {
+    auto found = std::upper_bound(providers.begin(), providers.end(), index,
+        [](std::size_t value, const Provider& provider) { return value < provider.start; });
+    if (found == providers.begin()) return 0;
+    --found;
+    if (!found->stamp || index - found->start >= found->count) return 0;
+    return found->stamp(index - found->start);
+}
+void LazyListScope::reuse(std::function<std::uint64_t(std::size_t)> stamp) {
+    if (!providers.empty()) providers.back().stamp = std::move(stamp);
 }
 void LazyListScope::items(std::size_t count, const std::function<void(std::size_t)>& content) {
     const auto start = item_count;
@@ -3414,6 +3716,9 @@ void LazyListScope::compose(const Modifier& modifier, const LazyListState& state
     float covered = probe ? lazy_start(*data, first) : 0;
     const float probe_w = std::max(0.f, build.window.w - 2 * modifier.pad_x);
     const float probe_h = std::max(0.f, data->viewport - 2 * modifier.pad_y);
+    const bool stamped = std::any_of(providers.begin(), providers.end(),
+                                     [](const Provider& provider) { return bool(provider.stamp); });
+    Node* old_list = stamped && build.reuse && build.last_root ? find_node(*build.last_root, node.id) : nullptr;
     for (std::size_t index = first; index < last; ++index) {
         const auto& key = data->keys[index];
         auto& stored = data->items[key];
@@ -3428,58 +3733,88 @@ void LazyListScope::compose(const Modifier& modifier, const LazyListState& state
         if (!build.ids->insert(item.id).second)
             throw std::logic_error("duplicate lazy node key: " + key);
 
-        Build item_build{};
-        item_build.node = &item;
-        item_build.ids = build.ids;
-        item_build.measure = build.measure;
-        item_build.canvas = build.canvas;
-        item_build.palettes = build.palettes;
-        item_build.slots = &stored->slots;
-        item_build.signal = build.signal;
-        item_build.task_clock = build.task_clock;
-        item_build.moving_layers = build.moving_layers;
-        item_build.scope = build.scope + "lazy:" + token(node.id) + token(key) + "/";
-        item_build.locals = build.locals;
-        item_build.now = build.now;
-        item_build.density = build.density;
-        item_build.font_scale = build.font_scale;
-        item_build.safe_top = build.safe_top;
-        item_build.full_window = build.full_window;
-        item_build.window = build.window;
-        item_build.palette = build.palette;
-        item_build.root_palette = build.root_palette;
-        item_build.status_fill = build.status_fill;
-        item_build.status_img = build.status_img;
-        item_build.root_theme = build.root_theme;
-        item_build.top_slot = build.top_slot;
-        item_build.has_status = build.has_status;
-        item_build.snap = build.snap;
-        item_build.overlays = build.overlays;
-        item_build.opacity = build.opacity;
-        item_build.input = build.input;
-        item_build.prefetch = build.prefetch;
-        item_build.text_style = build.text_style;
-        item_build.snack_host = build.snack_host;
-        {
-            Guard item_guard(item_build);
-            compose_item(index);
+        const auto stamp = row_stamp(item_stamp(index), data->keys, index);
+        if (!reuse_row(build, *stored, stamp, old_list, item)) {
+            Build item_build{};
+            item_build.pass = next_pass();
+            item_build.node = &item;
+            item_build.ids = build.ids;
+            item_build.measure = build.measure;
+            item_build.canvas = build.canvas;
+            item_build.palettes = build.palettes;
+            item_build.slots = &stored->slots;
+            item_build.signal = build.signal;
+            item_build.task_clock = build.task_clock;
+            item_build.moving_layers = build.moving_layers;
+            item_build.scope = build.scope + "lazy:" + token(node.id) + token(key) + "/";
+            item_build.locals = build.locals;
+            item_build.now = build.now;
+            item_build.density = build.density;
+            item_build.font_scale = build.font_scale;
+            item_build.safe_top = build.safe_top;
+            item_build.full_window = build.full_window;
+            item_build.window = build.window;
+            item_build.palette = build.palette;
+            item_build.root_palette = build.root_palette;
+            item_build.status_fill = build.status_fill;
+            item_build.status_img = build.status_img;
+            item_build.root_theme = build.root_theme;
+            item_build.top_slot = build.top_slot;
+            item_build.has_status = build.has_status;
+            item_build.snap = build.snap;
+            item_build.overlays = build.overlays;
+            item_build.opacity = build.opacity;
+            item_build.input = build.input;
+            item_build.prefetch = build.prefetch;
+            item_build.text_style = build.text_style;
+            item_build.snack_host = build.snack_host;
+            auto& memo = stored->memo;
+            memo.ok = false;
+            if (stamp) {
+                if (!memo.watch) memo.watch = std::make_shared<detail::Signal>();
+                memo.watch->parent = build.signal;
+                memo.watch->dirty = false;
+            }
+            const bool animated = build.signal->recompose_on_frame;
+            build.signal->recompose_on_frame = false;
+            const auto layers = build.overlays ? build.overlays->size() : 0;
+            const auto moving = build.moving_layers ? build.moving_layers->size() : 0;
+            {
+                Guard item_guard(item_build);
+                if (stamp) detail::captureStateReads(memo.watch, [&] { compose_item(index); });
+                else compose_item(index);
+            }
+            // Rows that animate, run side effects, open layers, or hold lists are rebuilt.
+            memo.ok = stamp && !build.signal->recompose_on_frame && item_build.side_effects.empty() &&
+                      layers == (build.overlays ? build.overlays->size() : 0) &&
+                      moving == (build.moving_layers ? build.moving_layers->size() : 0) && !has_lazy(item);
+            build.signal->recompose_on_frame = build.signal->recompose_on_frame || animated;
+            if (memo.ok) {
+                memo.stamp = stamp;
+                memo.env = row_env(build);
+                memo.palette = build.palette;
+                memo.effects = item_build.effects;
+                memo.backs = item_build.back_handlers;
+                memo.tasks = item_build.tasks;
+                memo.groups = item_build.task_groups;
+                memo.vis_on = item_build.vis_on;
+            }
+            for (auto it = stored->slots.begin(); it != stored->slots.end();) {
+                if (it->second->pass == item_build.pass) { ++it; continue; }
+                it = stored->slots.erase(it);
+            }
+            build.back_handlers.insert(build.back_handlers.end(),
+                                       item_build.back_handlers.begin(), item_build.back_handlers.end());
+            build.vis_on |= item_build.vis_on;
+            for (auto& effect : item_build.effects) build.effects.push_back(std::move(effect));
+            for (auto& effect : item_build.side_effects) build.side_effects.push_back(std::move(effect));
+            for (auto& task : item_build.tasks) build.tasks.push_back(std::move(task));
+            for (auto& group : item_build.task_groups) build.task_groups.push_back(std::move(group));
+            item_build.effects.clear();
+            item_build.side_effects.clear();
+            item_build.tasks.clear();
+            item_build.task_groups.clear();
         }
-        item_build.used.erase(item.id);
-        for (auto it = stored->slots.begin(); it != stored->slots.end();) {
-            if (item_build.used.count(it->first)) { ++it; continue; }
-            it = stored->slots.erase(it);
-        }
-        build.back_handlers.insert(build.back_handlers.end(),
-                                   item_build.back_handlers.begin(), item_build.back_handlers.end());
-        build.vis_on |= item_build.vis_on;
-        for (auto& effect : item_build.effects) build.effects.push_back(std::move(effect));
-        for (auto& effect : item_build.side_effects) build.side_effects.push_back(std::move(effect));
-        for (auto& task : item_build.tasks) build.tasks.push_back(std::move(task));
-        for (auto& group : item_build.task_groups) build.task_groups.push_back(std::move(group));
-        item_build.effects.clear();
-        item_build.side_effects.clear();
-        item_build.tasks.clear();
-        item_build.task_groups.clear();
         // Use the first rows' measured sizes to stop filling the initial
         // estimate. Layout corrects the window if the parent's bounds differ.
         probe = probe && !has_lazy(item);
@@ -3738,6 +4073,7 @@ struct Engine::Impl {
     }
 
     void compose() {
+        if (motion_note) motion_note("compose");
         Node next;
         next.id = "root"; next.mod = Modifier().fillMaxSize().clip();
         Slots staged = slots;
@@ -3755,6 +4091,7 @@ struct Engine::Impl {
         std::vector<std::shared_ptr<MovingLayer>> next_moving_layers;
         std::unordered_set<std::string> ids;
         Build build{};
+        build.pass = next_pass();
         build.ids = &ids;
         build.measure = [this](Node& node, float w, float h) { return measure(node, w, h); };
         build.canvas = &canvas;
@@ -3769,10 +4106,14 @@ struct Engine::Impl {
         build.snap = settling;
         build.overlays = &next_layers;
         build.moving_layers = &next_moving_layers;
+        build.last_root = &root;
+        build.last_palettes = &palettes;
+        build.reuse = cache_on && signal->only_scroll;
         signal->dirty = false;
+        signal->only_scroll = true;
         signal->recompose_on_frame = false;
         try { Guard guard(build); if (content) content(); }
-        catch (...) { signal->dirty = true; throw; }
+        catch (...) { mark_dirty(*signal); throw; }
         for (auto it = snacks.begin(); it != snacks.end();) {
             bool declared = std::any_of(next_layers.begin(), next_layers.end(), [&](const Node& node) {
                 return node.place == LayerPlace::Snack && node.id == it->first;
@@ -3805,7 +4146,7 @@ struct Engine::Impl {
                 [&](const std::string& scope) { return id.find(scope) != std::string::npos; });
         };
         for (auto it = staged.begin(); it != staged.end();) {
-            if (!build.used.count(it->first) && !retained(it->first)) it = staged.erase(it); else ++it;
+            if (it->second->pass != build.pass && !retained(it->first)) it = staged.erase(it); else ++it;
         }
         for (auto it = effects.begin(); it != effects.end();) {
             if (!ids.count(it->first) && !retained(it->first)) it = effects.erase(it); else ++it;
@@ -4067,7 +4408,7 @@ struct Engine::Impl {
                                        (static_cast<double>(state.grid_min) + state.grid_hgap);
                     const auto cols = static_cast<std::size_t>(
                         std::clamp(fit, 1., static_cast<double>(std::numeric_limits<int>::max())));
-                    if (cols != state.grid_cols_count) signal->dirty = true;
+                    if (cols != state.grid_cols_count) mark_dirty(*signal, true);
                 }
                 if (state.grid_cols_count > 1)
                     state.grid_cell = std::max(0.f, (usable - state.grid_hgap * (state.grid_cols_count - 1)) /
@@ -4127,11 +4468,11 @@ struct Engine::Impl {
                 // Correct the estimate when measurement exposes unmounted rows on the start side.
                 const float begin = static_cast<float>(state.position) - state.ink_start;
                 state.request = lazy_at(state, begin) < state.mounted_first;
-                if (state.request) signal->dirty = true;
+                if (state.request) mark_dirty(*signal, true);
             }
             if (!state.prefetch && state.grid) {
                 const auto [first, last] = lazy_window(state, static_cast<float>(state.position), state.viewport, 0);
-                if (first < state.mounted_first || last > state.mounted_last) signal->dirty = true;
+                if (first < state.mounted_first || last > state.mounted_last) mark_dirty(*signal, true);
             } else if (!state.keys.empty() &&
                        (!state.prefetch || node.edge_body || state.ink_start > 0 || state.ink_end > 0)) {
                 const float at = static_cast<float>(state.position);
@@ -4140,7 +4481,7 @@ struct Engine::Impl {
                 const bool need_end = state.mounted_last < state.keys.size() &&
                     (state.prefetch || state.mounted_last < first + lazy_limit) &&
                     ((!state.prefetch && first >= state.mounted_last) || end > lazy_start(state, state.mounted_last));
-                if (first < state.mounted_first || need_end) signal->dirty = true;
+                if (first < state.mounted_first || need_end) mark_dirty(*signal, true);
             }
             node.extent = extent;
             if (state.horizontal) {
@@ -4824,7 +5165,7 @@ struct Engine::Impl {
             const auto last = std::exchange(xform_at, {});
             TransformAt event{last.at, {}, 1, 0, last.fingers, last.box};
             callback(canceled ? Pointer::Cancel : Pointer::Up, event);
-            signal->dirty = true;
+            mark_dirty(*signal);
         }
     }
 
@@ -4832,7 +5173,7 @@ struct Engine::Impl {
         if (tap_wait.due >= 0 && time >= tap_wait.due) {
             const auto tap = tap_wait;
             tap_wait = {};
-            if (active_all(tap.id) && tap.click) { tap.click(); signal->dirty = true; }
+            if (active_all(tap.id) && tap.click) { tap.click(); mark_dirty(*signal); }
         }
         if (gest_id.empty()) return;
         if (!active_all(gest_id)) { end_gest(true); return; }
@@ -4849,7 +5190,7 @@ struct Engine::Impl {
         if (press) press(false);
         if (gest_cb.hold_scroll && !scroller.empty()) gest_id = scroller;
         hold({gest_box, start});
-        signal->dirty = true;
+        mark_dirty(*signal);
     }
 
     static float consume(const std::function<float(float)>& callback, float amount) {
@@ -4926,7 +5267,7 @@ struct Engine::Impl {
         const bool scrolled_changed = (state.value > .5f) != (value > .5f);
         if ((state.observe_value && value_changed)
             || (state.observe_maximum && maximum_changed)
-            || (state.observe_scrolled && scrolled_changed)) signal->dirty = true;
+            || (state.observe_scrolled && scrolled_changed)) mark_dirty(*signal);
         state.value = value; state.maximum = maximum;
         if (value_changed) state.value_observers.invalidate();
         if (maximum_changed) state.maximum_observers.invalidate();
@@ -4944,13 +5285,13 @@ struct Engine::Impl {
             if (node.lazy) {
                 if (!node.lazy->scrolling) {
                     node.lazy->scrolling = true;
-                    node.lazy->scrolling_observers.invalidate();
+                    list_notify(node.lazy->scrolling_observers);
                 }
                 lazy_scroll(*node.lazy, value);
                 auto& list = *node.lazy;
                 if (list.warm_on_scroll && !list.did_scroll) {
                     list.did_scroll = true;
-                    signal->dirty = true;
+                    mark_dirty(*signal, true);
                 }
                 const float edge = list.prefetch ? list.viewport * .35f : 0.f;
                 const bool need_end = list.mounted_last < list.keys.size() &&
@@ -4958,7 +5299,7 @@ struct Engine::Impl {
                 const bool need_beg = list.mounted_first > 0 &&
                     value <= lazy_start(list, list.mounted_first) + std::max(edge, list.ink_start);
                 if (need_end || need_beg) {
-                    signal->dirty = true;
+                    mark_dirty(*signal, true);
                 }
             }
         }
@@ -4975,7 +5316,7 @@ struct Engine::Impl {
     static void seek_state(detail::LazyData& state, bool running) {
         if (state.scrolling == running) return;
         state.scrolling = running;
-        state.scrolling_observers.invalidate();
+        list_notify(state.scrolling_observers);
     }
 
     bool seek_live(const Node& node) const {
@@ -5224,7 +5565,7 @@ struct Engine::Impl {
             fling.id.clear();
             if (node.lazy && node.lazy->scrolling) {
                 node.lazy->scrolling = false;
-                node.lazy->scrolling_observers.invalidate();
+                list_notify(node.lazy->scrolling_observers);
             }
             return;
         }
@@ -5303,7 +5644,7 @@ struct Engine::Impl {
             fling.id.clear();
             if (node->lazy && node->lazy->scrolling) {
                 node->lazy->scrolling = false;
-                node->lazy->scrolling_observers.invalidate();
+                list_notify(node->lazy->scrolling_observers);
             }
             const auto stop = std::exchange(fling_stop, {});
             if (stop) stop();
@@ -5367,7 +5708,27 @@ struct Engine::Impl {
         return clamp(static_cast<float>(fx.press.value()), 0, 1);
     }
 
-    void ripple(Node& node, Rect box, float corner, Color color, float alpha) {
+    // The nearest rounded fill around the node being painted.
+    struct Shell {
+        Rect box;
+        std::array<float, 4> radii;
+    };
+    std::optional<Shell> shell;
+
+    // A ripple that reaches a corner of its rounded container takes that corner's
+    // radius, so a plain row inside a card stays within the card's shape.
+    static std::array<float, 4> fit(Rect box, std::array<float, 4> radii, const Shell& outer) {
+        constexpr float slack = 1;
+        const bool left = box.x <= outer.box.x + slack, right = box.x + box.w >= outer.box.x + outer.box.w - slack;
+        const bool top = box.y <= outer.box.y + slack, bottom = box.y + box.h >= outer.box.y + outer.box.h - slack;
+        if (top && left) radii[0] = std::max(radii[0], outer.radii[0]);
+        if (top && right) radii[1] = std::max(radii[1], outer.radii[1]);
+        if (bottom && right) radii[2] = std::max(radii[2], outer.radii[2]);
+        if (bottom && left) radii[3] = std::max(radii[3], outer.radii[3]);
+        return radii;
+    }
+
+    void ripple(Node& node, Rect box, float corner, Color color, float alpha, const std::optional<Shell>& outer = {}) {
         auto it = effects.find(node.id);
         if (it == effects.end() || it->second.down < 0) return;
         auto& fx = it->second;
@@ -5388,7 +5749,11 @@ struct Engine::Impl {
                     fx.origin.y + (box.y + box.h * .5f - fx.origin.y) * fraction};
         Color layer = color.opacity(.12f * fade * alpha);
         float radius = start_r + (final_r - start_r) * progress;
-        if (node.mod.radii[0] >= 0) canvas.roundRipple(box, node.mod.radii, center, radius, layer);
+        auto radii = node.mod.radii;
+        if (radii[0] < 0) radii.fill(corner);
+        if (outer) radii = fit(box, radii, *outer);
+        if (radii != std::array<float, 4>{corner, corner, corner, corner} || node.mod.radii[0] >= 0)
+            canvas.roundRipple(box, radii, center, radius, layer);
         else canvas.ripple(box, corner, center, radius, layer);
         if (age < .225f || !fx.pressed) moving = true;
     }
@@ -5542,6 +5907,13 @@ struct Engine::Impl {
 
     void paint(Node& node, float dt, float alpha, Color inherited, Rect clip,
                bool allowed = true, bool in_stage = false) {
+        // Children see this node's rounded fill; siblings see the parent's again.
+        const auto outer = shell;
+        struct Keep {
+            std::optional<Shell>& ref;
+            std::optional<Shell> old;
+            ~Keep() { ref = std::move(old); }
+        } keep{shell, outer};
         if (!in_stage && node.moving_layer && node.moving_layer->window) {
             paint_window(node, dt, alpha, inherited, clip, allowed);
             return;
@@ -5757,6 +6129,7 @@ struct Engine::Impl {
         if (fill.a > 0 && !node.mod.brush && node.kind != Kind::Divider) {
             if (node.mod.radii[0] >= 0) canvas.roundRect(box, radii, fill.opacity(alpha));
             else canvas.rect(box, corner, fill.opacity(alpha));
+            if (*std::max_element(radii.begin(), radii.end()) > 0) shell = Shell{box, radii};
         }
         if (node.mod.brush) {
             const auto& brush = *node.mod.brush;
@@ -6326,7 +6699,7 @@ struct Engine::Impl {
             !canvas.fadeChildren(box, mask, children)) children();
         if (transformed_visibility) canvas.pop();
         if (node.kind == Kind::TabRow) tab_mark(node, dt, alpha);
-        if (node.kind == Kind::Button || node.mod.click) ripple(node, box, corner, ink, alpha);
+        if (node.kind == Kind::Button || node.mod.click) ripple(node, box, corner, ink, alpha, outer);
         if (clipping) canvas.unclip();
     }
 
@@ -6413,7 +6786,7 @@ struct Engine::Impl {
         fx.slide_raw = unit; fx.slide_at = event_at;
         auto change = node.change;
         if (change) change(value);
-        signal->dirty = true;
+        mark_dirty(*signal);
     }
 
     Node* text_field(bool controls = false) {
@@ -6622,7 +6995,7 @@ struct Engine::Impl {
                 replace_text(first, last, {}, false);
         }
         text_menu_on = false;
-        signal->dirty = true;
+        mark_dirty(*signal);
     }
 
     void select_word() {
@@ -6774,7 +7147,7 @@ struct Engine::Impl {
         wrap_field(canvas, *node, std::max(0.f, node->box.w - 2 * node->mod.pad_x));
         text_offset(*node);
         layout_dirty = true;
-        signal->dirty = true;
+        mark_dirty(*signal);
         auto callback = node->text_change;
         const auto marks = node->text_options.marks;
         if (changed && marks && marks->replace) marks->replace(edit.value, start, end, inserted.size());
@@ -6788,7 +7161,7 @@ struct Engine::Impl {
         edit.composing_start = edit.composing_end = 0;
         blink_at = -1;
         if (Node* node = text_field()) text_offset(*node);
-        signal->dirty = true;
+        mark_dirty(*signal);
     }
 
     void focus_text(Node& node, std::size_t cursor) {
@@ -6818,7 +7191,7 @@ struct Engine::Impl {
         word_selected = false;
         text_menu_on = false;
         caret_deadline = -1;
-        signal->dirty = true;
+        mark_dirty(*signal);
         pos_dirty = true;
     }
 
@@ -6834,7 +7207,7 @@ struct Engine::Impl {
         text_handle = 0;
         caret_deadline = tap_at = -1;
         blink_at = blink_due = -1;
-        signal->dirty = true;
+        mark_dirty(*signal);
         pos_dirty = true;
     }
 
@@ -6859,7 +7232,7 @@ struct Engine::Impl {
             if (!running) {
                 // Dispose exit content after its final animation sample.
                 node.visibility_content = motion.target;
-                if (!motion.target) signal->dirty = true;
+                if (!motion.target) mark_dirty(*signal);
                 node.vis.reset();
             }
         }
@@ -6872,7 +7245,7 @@ struct Engine::Impl {
         float dt = previous < 0 ? 0 : static_cast<float>(std::min(1., now - previous));
         // A time-based animation can keep the next frame running without
         // forcing more compositions at the current frame's timestamp.
-        if (now > previous && signal->recompose_on_frame) signal->dirty = true;
+        if (now > previous && signal->recompose_on_frame) mark_dirty(*signal);
         if (now > previous && vis_live) {
             vis_live = false;
             tick_vis(root);
@@ -6956,7 +7329,7 @@ Engine::Engine(Canvas& canvas) : impl(new Impl(canvas)) {}
 Engine::~Engine() = default;
 void Engine::setContent(Content content) {
     cancel(); impl->life.clear(impl->task_clock.get()); impl->content = std::move(content); impl->slots.clear();
-    impl->effects.clear(); impl->scrolls.clear(); impl->overlays.clear(); impl->signal->dirty = true; impl->cache_on = false;
+    impl->effects.clear(); impl->scrolls.clear(); impl->overlays.clear(); mark_dirty(*impl->signal); impl->cache_on = false;
     impl->snacks.clear(); impl->moving_layers.clear(); impl->vis_live = false;
 }
 void Engine::resize(int width, int height, float density) {
@@ -6981,7 +7354,7 @@ void Engine::insets(Insets value) {
 }
 void Engine::scheme(const Scheme& value) { impl->colors = impl->displayed = value; invalidate(); }
 const Scheme& Engine::scheme() const { return impl->displayed; }
-void Engine::invalidate() { impl->signal->dirty = true; }
+void Engine::invalidate() { mark_dirty(*impl->signal); }
 bool Engine::frame(double seconds) {
     if (impl->width <= 0 || impl->height <= 0) return false;
     float dt = impl->prepare(seconds);
@@ -7177,7 +7550,7 @@ void Engine::pointer(Pointer phase, float x, float y, double seconds) {
             [](const auto& row) { return bool(row.events.drag_fling); }))
             state.add_sample(state.flick_pts, state.flick_x, state.flick_y, point.x, point.y, event);
         if (on_focus) on_focus();
-        if (early_tap) { early_tap(); state.signal->dirty = true; }
+        if (early_tap) { early_tap(); mark_dirty(*state.signal); }
         return;
     }
     if (state.menu_press >= 0) {
@@ -7273,7 +7646,7 @@ void Engine::pointer(Pointer phase, float x, float y, double seconds) {
                 const float axis = state.gest_cb.pan_y ? point.y : point.x;
                 state.sample(axis, axis, event);
             }
-            state.signal->dirty = true;
+            mark_dirty(*state.signal);
             if (phase == Pointer::Up) {
                 state.end_gest(false);
                 state.block_tap = false;
@@ -7440,7 +7813,7 @@ void Engine::pointer(Pointer phase, float x, float y, double seconds) {
                 if (auto* scroll_node = state.active_all(state.scroller)) {
                     if (scroll_node->lazy && scroll_node->lazy->scrolling) {
                         scroll_node->lazy->scrolling = false;
-                        scroll_node->lazy->scrolling_observers.invalidate();
+                        list_notify(scroll_node->lazy->scrolling_observers);
                     }
                 }
                 const auto stop = std::exchange(state.fling_stop, {});
@@ -7461,7 +7834,7 @@ void Engine::pointer(Pointer phase, float x, float y, double seconds) {
         state.pressed.clear(); state.scroller.clear(); state.dragging = false; state.block_tap = false;
         state.samples.clear(); state.slide_lock = false; state.drag_shown = false; state.timed = false;
         state.end_gest(false);
-        if (click) { click(); state.signal->dirty = true; }
+        if (click) { click(); mark_dirty(*state.signal); }
     }
 }
 bool Engine::zoom(float factor, float x, float y, Vec2 delta) {
@@ -7472,7 +7845,7 @@ bool Engine::zoom(float factor, float x, float y, Vec2 delta) {
     const Vec2 move{delta.x / state.density, delta.y / state.density};
     if (state.zoom_move) {
         state.zoom_move(factor, point, move);
-        state.signal->dirty = true;
+        mark_dirty(*state.signal);
         return true;
     }
     if (state.signal->dirty) state.compose();
@@ -7490,7 +7863,7 @@ bool Engine::zoom(float factor, float x, float y, Vec2 delta) {
         state.zoom_done = done;
     }
     zoom(factor, point, move);
-    state.signal->dirty = true;
+    mark_dirty(*state.signal);
     return true;
 }
 void Engine::zoomEnd(bool canceled) {
@@ -7514,7 +7887,7 @@ bool Engine::startTransform(Vec2 center) {
     state.xform_id = std::move(id);
     state.xform_cb = std::move(callback);
     state.xform_at = event;
-    state.signal->dirty = true;
+    mark_dirty(*state.signal);
     return true;
 }
 
@@ -7528,7 +7901,7 @@ void Engine::transform(TransformAt value) {
     value.box = state.xform_at.box;
     state.xform_at = value;
     state.xform_cb(Pointer::Move, value);
-    state.signal->dirty = true;
+    mark_dirty(*state.signal);
 }
 
 void Engine::endTransform(bool canceled) { impl->end_xform(canceled); }
@@ -7602,7 +7975,7 @@ bool Engine::setTextInput(EditState value) {
     wrap_field(impl->canvas, *field, std::max(0.f, field->box.w - 2 * field->mod.pad_x));
     impl->text_offset(*field);
     impl->layout_dirty = true;
-    impl->signal->dirty = true;
+    mark_dirty(*impl->signal);
     if (swap) marks->replace(field->text, swap->start, swap->end, swap->bytes);
     else if (changed && field->text_change) field->text_change(field->text);
     return true;
@@ -7633,7 +8006,7 @@ bool Engine::finishComposingText() {
     if (!impl->text_field()) return false;
     if (impl->edit.composing_start == impl->edit.composing_end) return true;
     impl->edit.composing_start = impl->edit.composing_end = 0;
-    impl->signal->dirty = true;
+    mark_dirty(*impl->signal);
     return true;
 }
 bool Engine::deleteSurroundingText(std::size_t before, std::size_t after) {
@@ -7804,7 +8177,7 @@ void Engine::cancel() {
         if (auto* node = impl->active_all(scroll_id)) {
             if (node->lazy && node->lazy->scrolling) {
                 node->lazy->scrolling = false;
-                node->lazy->scrolling_observers.invalidate();
+                list_notify(node->lazy->scrolling_observers);
             }
         }
     }

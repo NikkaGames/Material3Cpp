@@ -3,6 +3,7 @@
 #include <m3/ui.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -61,6 +62,9 @@ public:
     void animateScrollBy(float distance) const;
     bool isScrollInProgress() const;
     LazyLayoutInfo layoutInfo() const;
+    // Layout for compose-time readers that may lag a scroll. Changes reach
+    // them at most every 150 ms while scrolling, and at once when it stops.
+    LazyLayoutInfo coarseLayout() const;
     // Returns the supplied key for a layout index, or empty for an unkeyed item.
     std::string itemKey(std::size_t index) const;
 private:
@@ -98,6 +102,11 @@ public:
     // Use a prefix to distinguish the same borrowed IDs in different sections.
     void items_view(std::size_t count, const std::function<void(std::size_t)>& content,
                     const std::function<std::string_view(std::size_t)>& key, std::string prefix);
+    // While only the list has scrolled, rows of the last items call whose stamp
+    // is unchanged are moved from the previous composition instead of rebuilt.
+    // State writes, invalidation and animation still rebuild every row, and
+    // neighboring keys join the stamp. Zero opts a row out.
+    void reuse(std::function<std::uint64_t(std::size_t)> stamp);
     template<class T, class ContentFn>
     void items(const std::vector<T>& values, ContentFn content) {
         const auto* source = &values;
@@ -130,6 +139,7 @@ private:
         std::function<std::string_view(std::size_t)> view = {};
         std::string prefix = {};
         bool full_row = false;
+        std::function<std::uint64_t(std::size_t)> stamp = {};
     };
     void append(std::string key, Content content, bool positional);
     void append_items(std::size_t count,
@@ -138,6 +148,7 @@ private:
                       bool positional, Span span = {});
     std::size_t item_span(std::size_t index, std::size_t cols, std::size_t free) const;
     void compose_item(std::size_t index) const;
+    std::uint64_t item_stamp(std::size_t index) const;
     void compose(const Modifier& modifier, const LazyListState& state,
                  bool horizontal, float spacedBy, float contentPaddingStart,
                  float contentPaddingEnd, bool reverseLayout,
